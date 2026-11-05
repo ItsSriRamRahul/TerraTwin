@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "terratwin"
+version = "0.1.0"
+description = "Digital twin + RL brain for farm resource management (irrigation first, AP/Telangana)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "gymnasium>=1.0",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+rl = ["torch>=2.2", "tensorboard>=2.15"]
+viz = ["matplotlib>=3.8", "seaborn>=0.13", "jupyter"]
+validate = ["aquacrop"]
+
+[tool.setuptools.packages.find]
+include = ["terratwin*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

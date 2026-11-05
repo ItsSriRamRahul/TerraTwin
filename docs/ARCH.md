@@ -2,7 +2,7 @@
 
 This document is the technical design of the TerraTwin brain: the digital twin, the two RL environments (**Irrigation Scheduler** and **Spot-Treatment**), their PPO networks, training, evaluation and deployment interfaces. For motivation and scope, see [CONCEPT.md](CONCEPT.md).
 
-> **Status:** design document. The current prototype (`DigitalTwin.ipynb`) covers synthetic soil-moisture map generation and a draft water-only environment. Everything else is planned. Irrigation is built first (see the roadmap in CONCEPT.md).
+> **Status:** design document. The active build plan for v1 (rabi maize, AP/Telangana, drip with one pump per zone) is [plans/rl-v1-irrigation.md](plans/rl-v1-irrigation.md); where they differ, the plan takes precedence for v1. The current prototype (`DigitalTwin.ipynb`) covers synthetic soil-moisture map generation and a draft water-only environment. Everything else is planned. Irrigation is built first (see the roadmap in CONCEPT.md).
 
 ---
 

@@ -32,18 +32,19 @@ satellite · probes · weather · soil cards
 
 | Doc | What's in it |
 |---|---|
-| [CONCEPT.md](CONCEPT.md) | The problem (with India's water crisis as the focus), the idea, why RL and a digital twin, what else the platform enables, scope, roadmap |
-| [ARCH.md](ARCH.md) | Technical design: FAO-56 twin, both RL environments, reward, PPO networks, training, data sources, evaluation, deployment, safety, Brain API & autonomy levels |
+| [CONCEPT.md](docs/CONCEPT.md) | The problem (with India's water crisis as the focus), the idea, why RL and a digital twin, what else the platform enables, scope, roadmap |
+| [ARCH.md](docs/ARCH.md) | Technical design: FAO-56 twin, both RL environments, reward, PPO networks, training, data sources, evaluation, deployment, safety, Brain API & autonomy levels |
+| [plans/rl-v1-irrigation.md](docs/plans/rl-v1-irrigation.md) | **Active plan:** RL v1 irrigation scheduler for rabi maize in AP/Telangana (drip, one pump per zone) |
 | [TODO.md](TODO.md) | Prioritised task list and open questions |
 
 ## Status
 
-Early prototype. Current work is in [`DigitalTwin.ipynb`](DigitalTwin.ipynb):
+Early prototype. Current work is in [`DigitalTwin.ipynb`](notebooks/DigitalTwin.ipynb):
 
 - **Synthetic field generation:** `generate_soil_moisture_map()` creates realistic soil-moisture grids from rotated Gaussian wet regions plus smoothed noise.
-- **Draft environment:** a first water-only `IrrigationEnv` (Gymnasium). Known issues are listed in [ARCH.md §13](ARCH.md#13-prototype-gaps-from-digitaltwinipynb).
+- **Draft environment:** a first water-only `IrrigationEnv` (Gymnasium). Known issues are listed in [ARCH.md §13](docs/ARCH.md#13-prototype-gaps-from-digitaltwinipynb).
 
-**Next:** an FAO-56 water-balance twin, then `IrrigationScheduleEnv` with power-window constraints, then the first PPO scheduler benchmarked against farmer practice, FAO-56 scheduling and MPC.
+**Next:** see the [RL v1 plan](docs/plans/rl-v1-irrigation.md): FAO-56 twin for rabi maize, then `IrrigationScheduleEnv` (one pump per zone, drip), then baselines and MPC, then PPO.
 
 ## Getting started
 
@@ -52,23 +53,34 @@ Requires Python 3.10+.
 ```bash
 python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
-pip install numpy matplotlib seaborn gymnasium jupyter
-jupyter notebook DigitalTwin.ipynb
+pip install -e ".[dev]"          # core + pytest
+pip install -e ".[dev,rl,viz]"   # + torch, tensorboard, plotting, notebooks
+pytest
 ```
-
-Planned training dependencies: `torch`, `sb3-contrib`, `tensorboard`.
 
 ## Repository layout
 
 ```
 TerraTwin/
-├── README.md            # you are here
-├── CONCEPT.md           # overall idea of the system
-├── ARCH.md              # twin + environments + PPO architecture
-└── DigitalTwin.ipynb    # prototype: field generation + draft env
+├── README.md, TODO.md, pyproject.toml
+├── docs/
+│   ├── CONCEPT.md            # why / what
+│   ├── ARCH.md               # long-term technical design
+│   └── plans/                # active build plans (start here)
+├── terratwin/
+│   ├── twin/                 # digital twin: fields, crop, ET0, water balance, yield, weather
+│   ├── envs/                 # Gymnasium environments
+│   ├── agents/               # PPO + policy networks
+│   ├── baselines/            # farmer, FAO-56 checkbook, threshold, MPC, random
+│   └── eval/                 # metrics + evaluation harness
+├── configs/                  # YAML: crop, site, reward, train
+├── scripts/                  # fetch_weather, train, evaluate
+├── notebooks/                # DigitalTwin.ipynb + experiments
+├── data/                     # raw/ + processed/ (gitignored, re-creatable)
+└── tests/
 ```
 
-The planned package structure is in [ARCH.md §14](ARCH.md#14-planned-repository-layout).
+The long-term package layout (API, safety, autonomy) is in [ARCH.md §14](docs/ARCH.md#14-planned-repository-layout).
 
 ## Key ideas
 
