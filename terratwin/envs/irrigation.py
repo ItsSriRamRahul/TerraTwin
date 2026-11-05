@@ -1,0 +1,447 @@
+"""IrrigationScheduleEnv: daily per-zone drip scheduling, one pump per zone.
+
+``IrrigationVecEnv`` is natively vectorised (N farms stepped together in NumPy) and is
+what training and evaluation use. ``IrrigationScheduleEnv`` wraps a single farm as a
+standard ``gymnasium.Env`` (for env_checker and quick experiments).
+
+Spec: docs/plans/rl-v1-irrigation.md §5.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import gymnasium as gym
+import numpy as np
+
+from ..twin.crop import MAIZE_RABI, CropParams, adjusted_p, crop_curves
+from ..twin.params import FarmRanges, sample_farm, sample_power_hours
+from ..twin.water_balance import effective_rain, grow_roots, water_balance_step
+from ..twin.weather import WeatherBank
+from ..twin.yield_response import daily_yield_loss, relative_yield, stage_etc_totals
+
+N_STAGES = 5
+FLOWERING = 2
+
+
+@dataclass
+class Prices:
+    maize_rs_per_kg: float = 24.0  # MSP 2025-26 ₹2,400/q (verify yearly)
+    water_rs_per_m3: float = 5.0  # groundwater shadow price (policy weight)
+    energy_rs_per_kwh: float = 7.0  # social cost of farm power, even when free to the farmer
+    dp_rs_per_m3: float = 2.0  # extra cost of deep percolation (leached nutrients)
+    infeasible_rs_per_h: float = 50.0  # requesting more pump-hours than power allows
+
+
+DEFAULT_PRICES = Prices()
+
+
+@dataclass
+class EnvConfig:
+    z_max: int = 8
+    cells_per_zone: int = 16
+    hours_levels: tuple[float, ...] = (0, 1, 2, 3, 4, 6, 8)
+    t_max: int = 150
+    forecast_days: int = 7
+    years: tuple[int, int] | None = (1991, 2014)
+    sites: list[str] | None = None
+    n_zones: int | None = None  # fixed zone count (curriculum); None = sample from farm ranges
+    forecast_noise: float = 0.0  # 0 = perfect forecast, 1 = realistic
+    obs_noise: float = 0.0  # std of noise on observed depletion fraction
+    fail_loss: float = 0.9  # terminate if farm relative-yield loss exceeds this
+    farm: FarmRanges = field(default_factory=FarmRanges)
+    prices: Prices = field(default_factory=Prices)
+    crop: CropParams = MAIZE_RABI
+
+
+ZONE_FEATURES = [
+    "dep_mean", "dep_p90", "p", "taw_mm/200", "kc", "zr/zr_max", "ky_today/1.5",
+    "ky_next14/1.5", "area_ha", "mm_per_h/2", "max_h/8", "last_h/8", "cum_loss",
+    "refill_h/8", "valid",
+]
+N_ZONE_F = len(ZONE_FEATURES)
+
+
+def n_farm_features(cfg: EnvConfig) -> int:
+    return 4 + 3 + 2 * cfg.forecast_days + 1 + 4 + 2
+
+
+class IrrigationVecEnv:
+    """N farms stepped in lock-step. Auto-resets finished farms.
+
+    Observations are a dict of float32 arrays:
+      ``zones`` (N, Z_max, F), ``farm`` (N, S), ``zone_mask`` (N, Z_max),
+      ``action_mask`` (N, Z_max, K).
+    Actions: int array (N, Z_max) of duration-level indices.
+    """
+
+    def __init__(self, num_envs: int, cfg: EnvConfig | None = None, bank: WeatherBank | None = None,
+                 seed: int = 0, autoreset: bool = True):
+        self.cfg = cfg or EnvConfig()
+        self.n = num_envs
+        self.autoreset = autoreset
+        full = bank or WeatherBank.load()
+        self.bank = full.subset(self.cfg.years, self.cfg.sites)
+        self.levels = np.asarray(self.cfg.hours_levels, dtype=float)
+        self.k = len(self.levels)
+        self.f_zone = N_ZONE_F
+        self.f_farm = n_farm_features(self.cfg)
+        self._seed_seq = np.random.SeedSequence(seed)
+        self._alloc()
+
+    # ------------------------------------------------------------------ setup
+    def _alloc(self):
+        c = self.cfg
+        N, Z, C, T, F = self.n, c.z_max, c.cells_per_zone, c.t_max, c.forecast_days
+        f = lambda *s: np.zeros(s)  # noqa: E731
+        self.t = np.zeros(N, int)
+        self.season_len = np.zeros(N, int)
+        self.season_idx = np.zeros(N, int)
+        self.kc, self.zr, self.ky, self.ky_ahead = f(N, T), f(N, T), f(N, T), f(N, T)
+        self.stage = np.full((N, T), -1, int)
+        self.et0, self.rain, self.power = f(N, T + F), f(N, T + F), f(N, T + F)
+        self.fc_et0_mult, self.fc_rain_mult = np.ones((N, T, F)), np.ones((N, T, F))
+        self.fc_rain_miss = np.zeros((N, T, F), bool)
+        self.fc_rain_false = f(N, T, F)
+        self.obs_eps = f(N, T, Z)
+        self.etc_stage = f(N, N_STAGES)
+        self.valid = np.zeros((N, Z), bool)
+        self.area, self.q, self.hmax, self.kw, self.eff = f(N, Z), f(N, Z), f(N, Z), f(N, Z), f(N, Z)
+        self.last_h, self.cum_loss = f(N, Z), f(N, Z)
+        self.taw_per_m, self.unif = np.ones((N, Z, C)), np.ones((N, Z, C))
+        self.dr, self.taw = f(N, Z, C), np.ones((N, Z, C))
+        self.eta_stage = f(N, Z, C, N_STAGES)
+        self.ym, self.max_inf, self.subsoil = f(N), f(N), f(N)
+        self.n_sim, self.n_zones = np.ones(N, int), np.ones(N, int)
+        self.acc = {k: f(N) for k in (
+            "water_m3", "energy_kwh", "pump_h", "dp_m3", "irr_mm", "rain_eff_mm", "reward_rs",
+            "stress_days_flowering", "infeasible_h", "yield_loss_rs", "water_rs", "energy_rs", "dp_rs")}
+
+    def _reset_one(self, i: int, rng: np.random.Generator, season: int | None):
+        c, Z, C, T, F = self.cfg, self.cfg.z_max, self.cfg.cells_per_zone, self.cfg.t_max, self.cfg.forecast_days
+        farm = sample_farm(rng, c.farm, C, n_zones=c.n_zones)
+        z = farm.n_zones
+        if z > Z:
+            raise ValueError(f"farm has {z} zones > z_max={Z}")
+        s = int(rng.integers(self.bank.n)) if season is None else int(season)
+        self.season_idx[i] = s
+
+        cc = crop_curves(c.crop, np.array([farm.stretch]), np.array([farm.kc_mid]), T)
+        self.season_len[i] = cc.season_len[0]
+        self.kc[i], self.zr[i], self.ky[i], self.stage[i] = cc.kc[0], cc.zr[0], cc.ky[0], cc.ky_stage_id[0]
+        ahead = self.ky[i].copy()
+        for k in range(1, 14):
+            ahead[:-k] = np.maximum(ahead[:-k], self.ky[i, k:])
+        self.ky_ahead[i] = ahead
+
+        off = farm.sowing_offset
+        self.et0[i] = self.bank.et0[s, off : off + T + F]
+        self.rain[i] = self.bank.rain[s, off : off + T + F]
+        self.power[i] = sample_power_hours(rng, farm.power_profile, T + F)
+        etc = self.kc[i] * self.et0[i, :T]
+        self.etc_stage[i] = stage_etc_totals(etc[None], self.stage[i][None], N_STAGES)[0]
+
+        # Forecast errors (pre-sampled → identical across policies for the same seed)
+        nz = c.forecast_noise
+        lead = np.arange(F)[None, :]
+        self.fc_et0_mult[i] = 1.0 + nz * 0.08 * np.sqrt(lead + 1) * rng.standard_normal((T, F))
+        self.fc_rain_mult[i] = np.exp(nz * 0.6 * rng.standard_normal((T, F)))
+        self.fc_rain_miss[i] = rng.random((T, F)) < nz * 0.04 * (lead + 1)
+        self.fc_rain_false[i] = np.where(rng.random((T, F)) < nz * 0.03, rng.exponential(6.0, (T, F)), 0.0)
+        self.obs_eps[i] = c.obs_noise * rng.standard_normal((T, Z))
+
+        self.valid[i] = False
+        self.valid[i, :z] = True
+        for arr, val in ((self.area, farm.area_ha), (self.q, farm.pump_q), (self.hmax, farm.pump_max_h),
+                         (self.kw, farm.pump_kw), (self.eff, farm.efficiency)):
+            arr[i] = 0.0
+            arr[i, :z] = val
+        self.taw_per_m[i] = 1.0
+        self.taw_per_m[i, :z] = farm.taw_per_m
+        self.unif[i] = 1.0
+        self.unif[i, :z] = farm.uniformity
+        self.taw[i] = self.taw_per_m[i] * self.zr[i, 0]
+        self.dr[i] = farm.init_dep_frac * self.taw[i]
+        self.eta_stage[i] = 0.0
+        self.last_h[i] = 0.0
+        self.cum_loss[i] = 0.0
+        self.ym[i], self.max_inf[i], self.subsoil[i] = farm.ym_kg_ha, farm.max_infiltration, farm.subsoil_dep_frac
+        self.n_sim[i], self.n_zones[i] = farm.max_simultaneous, z
+        self.t[i] = 0
+        for v in self.acc.values():
+            v[i] = 0.0
+
+    def reset(self, seed: int | None = None, options: dict | None = None):
+        """Reset all farms.
+
+        ``options`` may contain ``seeds`` (per-farm int seeds) and ``season_idx``
+        (per-farm index into the weather bank) for reproducible evaluation.
+        """
+        options = options or {}
+        if seed is not None:
+            self._seed_seq = np.random.SeedSequence(seed)
+        seeds = options.get("seeds")
+        seasons = options.get("season_idx")
+        for i in range(self.n):
+            rng = np.random.default_rng(seeds[i] if seeds is not None else self._seed_seq.spawn(1)[0])
+            self._reset_one(i, rng, None if seasons is None else seasons[i])
+        self.done = np.zeros(self.n, bool)
+        return self._obs()
+
+    # ------------------------------------------------------------------ helpers
+    def _row(self, a2d, offset=0):
+        """a2d[n, t[n] + offset] for every env (clipped to array length)."""
+        idx = np.minimum(self.t + offset, a2d.shape[1] - 1)
+        return a2d[np.arange(self.n), idx]
+
+    def forecast(self):
+        """(et0_fc, rain_fc), each (N, F): forecasts issued this morning for days t..t+F-1."""
+        F, ar = self.cfg.forecast_days, np.arange(self.n)
+        tt = np.minimum(self.t, self.cfg.t_max - 1)
+        idx = self.t[:, None] + np.arange(F)[None, :]
+        et0_true = np.take_along_axis(self.et0, idx, 1)
+        rain_true = np.take_along_axis(self.rain, idx, 1)
+        et0_fc = np.maximum(et0_true * self.fc_et0_mult[ar, tt], 0.0)
+        rain_fc = np.where(self.fc_rain_miss[ar, tt], 0.0, rain_true * self.fc_rain_mult[ar, tt])
+        return et0_fc, rain_fc + self.fc_rain_false[ar, tt]
+
+    def max_hours_today(self):
+        """Per-zone feasible hours today: min(borewell limit, power window). (N, Z)"""
+        p = self._row(self.power)[:, None]
+        return np.where(self.valid, np.minimum(self.hmax, p), 0.0)
+
+    def action_mask(self):
+        return self.levels[None, None, :] <= self.max_hours_today()[:, :, None] + 1e-9
+
+    def mm_per_hour(self):
+        """Net mm/h reaching the zone (mean over cells) per pump-hour. (N, Z)"""
+        return np.where(self.valid, self.q * self.eff / np.maximum(self.area * 10.0, 1e-9), 0.0)
+
+    def _obs(self):
+        c, N, Z = self.cfg, self.n, self.cfg.z_max
+        tt = np.minimum(self.t, c.t_max - 1)
+        ar = np.arange(N)
+        et0_fc, rain_fc = self.forecast()
+        kc_t = self.kc[ar, tt]
+        p = adjusted_p(c.crop.p_base, kc_t * et0_fc[:, 0])
+
+        dep = self.dr / np.maximum(self.taw, 1e-9)
+        dep_mean = dep.mean(-1) + self.obs_eps[ar, tt]
+        dep_p90 = dep_mean + 1.28 * dep.std(-1)
+        taw_mean = self.taw.mean(-1)
+        mmh = self.mm_per_hour()
+        zf = np.stack([
+            np.clip(dep_mean, 0, 1.2), np.clip(dep_p90, 0, 1.2),
+            np.broadcast_to(p[:, None], (N, Z)),
+            taw_mean / 200.0,
+            np.broadcast_to(kc_t[:, None], (N, Z)),
+            np.broadcast_to((self.zr[ar, tt] / c.crop.zr_max)[:, None], (N, Z)),
+            np.broadcast_to((self.ky[ar, tt] / 1.5)[:, None], (N, Z)),
+            np.broadcast_to((self.ky_ahead[ar, tt] / 1.5)[:, None], (N, Z)),
+            self.area, mmh / 2.0, self.hmax / 8.0, self.last_h / 8.0, self.cum_loss,
+            np.clip(np.clip(dep_mean, 0, 1) * taw_mean / np.maximum(mmh, 1e-3) / 8.0, 0, 3),
+            self.valid.astype(float),
+        ], axis=-1) * self.valid[..., None]
+
+        pw = self.power
+        pr = c.prices
+        ff = np.concatenate([
+            np.stack([self.t / self.season_len, self.season_len / 150.0,
+                      self._row(pw) / 24.0,
+                      self.n_sim * self._row(pw) / (24.0 * Z)], -1),
+            np.stack([self._row(pw, k) / 24.0 for k in (1, 2, 3)], -1),
+            et0_fc / 8.0,
+            np.log1p(rain_fc) / 3.0,
+            (self.n_zones / Z)[:, None],
+            np.broadcast_to(np.array([pr.water_rs_per_m3 / 5, pr.energy_rs_per_kwh / 7,
+                                      pr.dp_rs_per_m3 / 2, pr.maize_rs_per_kg / 24]), (N, 4)),
+            np.broadcast_to(np.array([c.forecast_noise, c.obs_noise * 10]), (N, 2)),
+        ], axis=-1)
+        return {
+            "zones": zf.astype(np.float32),
+            "farm": ff.astype(np.float32),
+            "zone_mask": self.valid.astype(np.float32),
+            "action_mask": self.action_mask(),
+        }
+
+    def _project(self, hours, cap):
+        """Trim the largest requests one level at a time until Σ hours <= cap."""
+        lvl = np.searchsorted(self.levels, hours - 1e-9)
+        excess = hours.sum(1) - cap
+        infeasible = np.maximum(excess, 0.0)
+        while True:
+            over = hours.sum(1) > cap + 1e-9
+            if not over.any():
+                break
+            rows = np.nonzero(over)[0]
+            j = np.argmax(hours[rows], axis=1)
+            lvl[rows, j] = np.maximum(lvl[rows, j] - 1, 0)
+            hours[rows, j] = self.levels[lvl[rows, j]]
+        return hours, infeasible
+
+    # ------------------------------------------------------------------ step
+    def step(self, action: np.ndarray):
+        c, N = self.cfg, self.n
+        ar = np.arange(N)
+        t = self.t.copy()
+        pr = c.prices
+
+        # 1. Decode + enforce constraints
+        action = np.asarray(action, dtype=int).reshape(N, c.z_max)
+        req = self.levels[np.clip(action, 0, self.k - 1)] * self.valid
+        maxh = self.max_hours_today()
+        hours = req.copy()
+        bad = hours > maxh + 1e-9
+        if bad.any():  # snap invalid (unmasked) requests down to the largest valid level
+            ok = self.levels[None, None, :] <= maxh[:, :, None] + 1e-9
+            best = self.levels[np.maximum(ok.sum(-1) - 1, 0)]
+            hours = np.where(bad, best, hours)
+        cap = self.n_sim * self._row(self.power)
+        hours, infeasible_h = self._project(hours, cap)
+
+        # 2. Weather + crop for today
+        et0 = self.et0[ar, t]
+        rain = self.rain[ar, t]
+        stage = self.stage[ar, t]
+        etc = self.kc[ar, t] * et0
+        p = adjusted_p(c.crop.p_base, etc)
+        rain_eff = effective_rain(rain, self.max_inf)
+
+        # 3. Root growth, then FAO-56 balance per cell
+        taw_new = self.taw_per_m * self.zr[ar, t][:, None, None]
+        self.dr = grow_roots(self.dr, self.taw, taw_new, self.subsoil[:, None, None])
+        self.taw = taw_new
+        gross_mm = self.q * hours / np.maximum(self.area * 10.0, 1e-9)  # (N, Z)
+        irr_net = (gross_mm * self.eff)[..., None] * self.unif
+        ws = water_balance_step(self.dr, self.taw, p[:, None, None], etc[:, None, None],
+                                rain_eff[:, None, None], irr_net)
+        self.dr = ws.dr
+        stage_c = np.maximum(stage, 0)
+        self.eta_stage[ar, :, :, stage_c] += ws.eta
+
+        # 4. Yield loss (additive daily form) per zone
+        etc_tot = self.etc_stage[ar, stage_c]
+        loss_z = daily_yield_loss(self.ky[ar, t][:, None], etc[:, None],
+                                  ws.eta.mean(-1), etc_tot[:, None]) * self.valid
+        self.cum_loss += loss_z
+
+        # 5. Costs (₹)
+        value_per_ha = pr.maize_rs_per_kg * self.ym  # ₹/ha at full yield
+        water_m3 = (self.q * hours).sum(1)
+        energy = (self.kw * hours).sum(1)
+        dp_m3 = (ws.dp.mean(-1) * self.area * 10.0).sum(1)
+        yield_loss_rs = value_per_ha * (self.area * loss_z).sum(1)
+        water_rs = pr.water_rs_per_m3 * water_m3
+        energy_rs = pr.energy_rs_per_kwh * energy
+        dp_rs = pr.dp_rs_per_m3 * dp_m3
+        infeas_rs = pr.infeasible_rs_per_h * infeasible_h
+        reward_rs = -(yield_loss_rs + water_rs + energy_rs + dp_rs + infeas_rs)
+
+        # 6. Bookkeeping
+        tot_area = self.area.sum(1)
+        a = self.acc
+        a["water_m3"] += water_m3
+        a["energy_kwh"] += energy
+        a["pump_h"] += hours.sum(1)
+        a["dp_m3"] += dp_m3
+        a["irr_mm"] += (gross_mm * self.area).sum(1) / tot_area
+        a["rain_eff_mm"] += rain_eff
+        a["infeasible_h"] += infeasible_h
+        a["stress_days_flowering"] += (stage == FLOWERING) & (
+            ((ws.ks.mean(-1) < 0.95) & self.valid).any(1))
+        a["yield_loss_rs"] += yield_loss_rs
+        a["water_rs"] += water_rs
+        a["energy_rs"] += energy_rs
+        a["dp_rs"] += dp_rs
+        self.last_h = hours
+        self.t += 1
+
+        # 7. Termination: harvest, or crop failure
+        farm_loss = (self.area * self.cum_loss).sum(1) / tot_area
+        failed = farm_loss >= c.fail_loss
+        harvested = self.t >= self.season_len
+        done = failed | harvested
+
+        info = {"hours": hours}
+        if done.any():
+            # Terminal correction: replace the additive loss with exact FAO-33 multiplicative yield
+            rel = relative_yield(self.eta_stage, self.etc_stage[:, None, None, :], c.crop.ky_stage).mean(-1)
+            rel = np.where(failed[:, None], 0.0, rel)
+            corr = value_per_ha * (self.area * (rel - (1.0 - self.cum_loss))).sum(1)
+            reward_rs = np.where(done, reward_rs + corr, reward_rs)
+            a["yield_loss_rs"] -= np.where(done, corr, 0.0)
+            a["reward_rs"] += reward_rs
+            idx = np.nonzero(done)[0]
+            info["final"] = self._metrics(idx, rel[idx], failed[idx])
+            info["final_idx"] = idx
+        else:
+            a["reward_rs"] += reward_rs
+
+        reward = reward_rs / (tot_area * 1000.0)  # thousand ₹ per ha
+        self.done = done
+        if self.autoreset and done.any():
+            for i in np.nonzero(done)[0]:
+                self._reset_one(i, np.random.default_rng(self._seed_seq.spawn(1)[0]), None)
+        return self._obs(), reward.astype(np.float32), done, info
+
+    def _metrics(self, idx, rel_zone, failed):
+        area = self.area[idx]
+        tot = area.sum(1)
+        rel = (area * rel_zone).sum(1) / tot
+        yld = rel * self.ym[idx]
+        a = {k: v[idx] for k, v in self.acc.items()}
+        water_m3_ha = a["water_m3"] / tot
+        return {
+            "rel_yield": rel,
+            "yield_kg_ha": yld,
+            "irr_mm": a["irr_mm"],
+            "water_m3_ha": water_m3_ha,
+            "wp_kg_m3": yld / np.maximum(water_m3_ha, 1e-9),
+            "pump_h_ha": a["pump_h"] / tot,
+            "energy_kwh_ha": a["energy_kwh"] / tot,
+            "dp_mm": a["dp_m3"] / tot / 10.0,
+            "dp_frac": a["dp_m3"] / np.maximum(a["water_m3"] + a["rain_eff_mm"] * 10.0 * tot, 1.0),
+            "stress_days_flowering": a["stress_days_flowering"],
+            "infeasible_h": a["infeasible_h"],
+            "return_rs_ha": a["reward_rs"] / tot,
+            "profit_rs_ha": (yld * self.cfg.prices.maize_rs_per_kg
+                             - (a["water_rs"] + a["energy_rs"]) / tot),
+            "failed": failed.astype(float),
+            "season_idx": self.season_idx[idx].astype(float),
+        }
+
+
+class IrrigationScheduleEnv(gym.Env):
+    """Single-farm gymnasium wrapper around ``IrrigationVecEnv``."""
+
+    metadata = {"render_modes": []}
+
+    def __init__(self, cfg: EnvConfig | None = None, bank: WeatherBank | None = None):
+        self.cfg = cfg or EnvConfig()
+        self.venv = IrrigationVecEnv(1, self.cfg, bank, autoreset=False)
+        Z, K, F, S = self.cfg.z_max, self.venv.k, self.venv.f_zone, self.venv.f_farm
+        self.observation_space = gym.spaces.Dict({
+            "zones": gym.spaces.Box(-np.inf, np.inf, (Z, F), np.float32),
+            "farm": gym.spaces.Box(-np.inf, np.inf, (S,), np.float32),
+            "zone_mask": gym.spaces.Box(0, 1, (Z,), np.float32),
+            "action_mask": gym.spaces.MultiBinary((Z, K)),
+        })
+        self.action_space = gym.spaces.MultiDiscrete([K] * Z)
+
+    def _single(self, obs):
+        o = {k: v[0] for k, v in obs.items()}
+        o["action_mask"] = o["action_mask"].astype(np.int8)
+        return o
+
+    def reset(self, *, seed=None, options=None):
+        super().reset(seed=seed)
+        s = int(self.np_random.integers(2**31))
+        obs = self.venv.reset(options={"seeds": [s], **(options or {})})
+        return self._single(obs), {}
+
+    def step(self, action):
+        obs, r, done, info = self.venv.step(np.asarray(action)[None])
+        out = {}
+        if "final" in info:
+            out = {k: float(v[0]) for k, v in info["final"].items()}
+        return self._single(obs), float(r[0]), bool(done[0]), False, out

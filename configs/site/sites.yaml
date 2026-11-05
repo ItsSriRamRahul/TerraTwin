@@ -1,0 +1,21 @@
+# Weather / soil sites for the twin. Coordinates are approximate district HQs.
+# Weather: NASA POWER daily (AG community), fetched by scripts/fetch_weather.py.
+# Soils: dominant types per district (ranges are in terratwin/twin/params.py).
+#
+# Karimnagar is the primary evaluation site (see docs/plans/rl-v1-irrigation.md).
+# The other sites add weather diversity to training (domain randomisation).
+
+primary: karimnagar
+
+sites:
+  karimnagar:   {state: TS, lat: 18.44, lon: 79.13, soils: [red_loamy, black_clay]}
+  nizamabad:    {state: TS, lat: 18.67, lon: 78.10, soils: [red_loamy, black_clay]}
+  warangal:     {state: TS, lat: 17.98, lon: 79.60, soils: [red_loamy, black_clay]}
+  anantapur:    {state: AP, lat: 14.68, lon: 77.60, soils: [red_loamy]}
+  kurnool:      {state: AP, lat: 15.83, lon: 78.04, soils: [red_loamy, black_clay]}
+
+# Rabi seasons are labelled by sowing year (Oct–Nov of year Y → harvest Feb–Apr of Y+1).
+years:
+  train: [1991, 2014]
+  val:   [2015, 2019]
+  test:  [2020, 2024]

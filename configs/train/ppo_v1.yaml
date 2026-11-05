@@ -1,0 +1,29 @@
+# PPO v1 scheduler curriculum (docs/plans/rl-v1-irrigation.md, Phase 4).
+# Stage 4 (noisy depletion + GRU) and 5 (shared aquifer) come later.
+
+ppo:
+  num_envs: 256
+  num_steps: 128
+  gamma: 0.995
+  gae_lambda: 0.95
+  lr: 3.0e-4
+  update_epochs: 4
+  num_minibatches: 8
+  ent_coef: 0.005
+  hidden: 128
+  device: cuda
+  eval_every: 20
+
+base_env:
+  years: [1991, 2014]   # train seasons; val 2015-2019 used for checkpoint selection
+
+stages:
+  - name: s1_one_zone
+    steps: 3000000
+    env: {n_zones: 1}
+  - name: s2_multi_zone
+    steps: 20000000
+    env: {}
+  - name: s3_noisy_forecast
+    steps: 20000000
+    env: {forecast_noise: 1.0}

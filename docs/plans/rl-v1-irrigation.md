@@ -99,7 +99,7 @@ Within each zone, TAW and initial depletion vary from cell to cell. This uses th
 | Pilot farm (probes + pump logs) | — | Calibration + ground truth | **not available yet** |
 | AquaCrop (`aquacrop` Python package) | FAO | Independent validation backend | Phase 5 |
 
-**Year split (no leakage):** train 1991–2015 · validate 2016–2020 · **test 2021–2025**.
+**Year split (no leakage), by sowing year:** train 1991–2014 · validate 2015–2019 · **test 2020–2024**. (A season sown in 2025 ends in 2026, after the data, so the split moved back a year.) Weather comes from 5 districts (Karimnagar, Nizamabad, Warangal in TS; Anantapur, Kurnool in AP; see `configs/site/sites.yaml`), giving 170 rabi seasons.
 Raw downloads go in `data/raw/` (gitignored) and are re-created with `scripts/fetch_weather.py`.
 
 ---
@@ -127,7 +127,7 @@ r_t = − price · Ym · Σ_z area_z · Ky_stage · (1 − ETa/ETc)_z / T_stage 
       − c_infeas · infeasible request
 r_T += 0  (all value is already in the shaped terms; terminal relative yield is logged)
 ```
-Default weights live in `configs/reward/*.yaml`. They are fixed in v1. Conditioning the policy on the weights (for the app's slider) comes in Phase 4b.
+Default prices/weights live in `Prices` (`terratwin/envs/irrigation.py`): maize ₹24/kg, water ₹5/m³, energy ₹7/kWh, deep percolation ₹2/m³. They are fixed in v1. Conditioning the policy on the weights (for the app's slider) comes in Phase 4b.
 
 **Episode:** reset samples the farm, zones, soil, pumps, sowing date (Oct 15 – Nov 30), weather year (from the split) and twin parameters. The episode is truncated at harvest and terminated if the crop fails.
 
@@ -137,36 +137,39 @@ Default weights live in `configs/reward/*.yaml`. They are fixed in v1. Condition
 
 Each phase ends with tests passing and a short entry in TODO.md.
 
-### Phase 0: repo + skeleton *(this commit)*
+### Phase 0: repo + skeleton ✅
 - [x] Organise the repo (§8), `pyproject.toml`, `.gitignore`, pytest
 - [x] Port `generate_soil_moisture_map()` → `terratwin/twin/fields.py` with a seeded `rng`, generalised to any layer, plus a zone partition generator. Tests.
 
-### Phase 1: twin v1 (water)
-- [ ] `twin/crop.py`: maize parameters, Kc curve, root growth, stage lookup
-- [ ] `twin/et0.py`: Penman–Monteith; **test against FAO-56 Example 18** (ET₀ = 3.9 mm/day)
-- [ ] `twin/water_balance.py`: vectorised FAO-56 balance; test against hand-worked cases and mass conservation
-- [ ] `twin/yield_response.py`: FAO-33 stage-wise Ky
-- [ ] `twin/weather.py`: NASA POWER loader, season slicing, forecast noise model
-- [ ] `scripts/fetch_weather.py`: cache Karimnagar 1991–2025 to `data/raw/`
-- [ ] `twin/params.py`: `TwinParams` dataclass + domain-randomisation ranges
+### Phase 1: twin v1 (water) ✅
+- [x] `twin/crop.py`: maize parameters, Kc curve, root growth, stage lookup
+- [x] `twin/et0.py`: Penman–Monteith; **test against FAO-56 Example 18** (ET₀ = 3.9 mm/day)
+- [x] `twin/water_balance.py`: vectorised FAO-56 balance; test against hand-worked cases and mass conservation
+- [x] `twin/yield_response.py`: FAO-33 stage-wise Ky
+- [x] `twin/weather.py`: NASA POWER loader, season slicing, forecast noise model
+- [x] `scripts/fetch_weather.py`: cache 5 AP/TS districts, 1991–2025, to `data/raw/`
+- [x] `twin/params.py`: `FarmRanges` + `sample_farm` (domain randomisation)
 - [ ] Notebook: run 1 season with "no irrigation" and "always irrigate" and plot depletion, Ks and yield. Sanity check: rain-fed yield should be close to zero, and full irrigation should need about 450–550 mm of water.
 
-### Phase 2: env
-- [ ] `envs/irrigation.py` as specified in §5, with masking and projection
-- [ ] `gymnasium.utils.env_checker` passes, a random-rollout smoke test, and determinism under a seed
-- [ ] Vectorised wrapper; target ≥ 20k env-steps/s on CPU
-- [ ] Plots: per-zone depletion and the pump schedule timeline
+### Phase 2: env ✅ (plots pending)
+- [x] `envs/irrigation.py` as specified in §5, with masking and projection
+- [x] `gymnasium.utils.env_checker` passes, a random-rollout smoke test, and determinism under a seed
+- [x] Vectorised wrapper; target ≥ 20k env-steps/s on CPU
+- [x] Plots: per-zone depletion and the pump schedule timeline (`scripts/visualise.py`)
 
-### Phase 3: baselines + evaluation harness
-- [ ] `baselines/`: random, **farmer** (fixed X h every Y days), **FAO-56 checkbook** (irrigate at RAW, refill to FC), threshold, **MPC** (7-day horizon, same forecast as RL), **oracle MPC** (perfect forecast)
-- [ ] `scripts/evaluate.py`: test years × seeds → metrics table (water productivity, m³, pump-hours, relative yield, stress-days at flowering, DP fraction)
+### Phase 3: baselines + evaluation harness ✅
+- [x] `baselines/`: random, **farmer** (fixed X h every Y days), **FAO-56 checkbook** (irrigate at RAW, refill to FC), threshold, **MPC** (7-day horizon, same forecast as RL), **oracle MPC** (perfect forecast)
+- [x] `scripts/evaluate.py`: test years × seeds → metrics table (water productivity, m³, pump-hours, relative yield, stress-days at flowering, DP fraction)
 
-### Phase 4: PPO
-- [ ] `agents/ppo.py` (CleanRL style) with action masking
-- [ ] `agents/scheduler_net.py`: **shared per-zone MLP** (parameter sharing makes it permutation-equivariant and size-agnostic), a pooled farm context and a value head
-- [ ] Curriculum: (1) 1 zone, perfect forecast → (2) multiple zones and power limits → (3) noisy forecasts → (4) noisy depletion estimates and GRU → (5) shared aquifer and full randomisation
-- [ ] Logging: TensorBoard, one curve per reward component; checkpoints saved with their YAML config
-- [ ] **Milestone check vs MPC** (§1)
+### Phase 4: PPO ✅ stages 1–3 (results: [2026-11-04](../results/2026-11-04-ppo-v1.md))
+- [x] `agents/ppo.py` (CleanRL style) with action masking
+- [x] `agents/scheduler_net.py`: **shared per-zone MLP** (parameter sharing makes it permutation-equivariant and size-agnostic), a pooled farm context and a value head
+- [x] Curriculum stages 1–3: (1) 1 zone, perfect forecast → (2) multiple zones and power limits → (3) noisy forecasts
+- [ ] Curriculum stages 4–5: (4) noisy depletion estimates + GRU → (5) shared aquifer and full randomisation
+- [x] Logging: TensorBoard (episode metrics + losses); checkpoints saved with their config
+- [x] **Milestone check vs MPC** (§1): met in the FAO-56 twin (+12 % WP, equal yield, +₹2.3k/ha). Caveats are in the results doc; a stronger MPC is needed to confirm.
+- [ ] Strengthen MPC (horizon, CEM budget, stage-aware terminal value) and re-check the milestone
+- [ ] Fix early-season over-irrigation (deep percolation): tune `dp_rs_per_m3` or add an early-stage feature
 - [ ] 4b: condition the policy on the reward weights; attention across zones if MLP sharing plateaus
 
 ### Phase 5: validation + robustness
@@ -180,6 +183,15 @@ Each phase ends with tests passing and a short entry in TODO.md.
 - [ ] Validate on DSSAT-CERES-Maize (better N model than AquaCrop)
 
 ---
+
+### Implementation notes (where the build differs from the plan above)
+- **Zones as sampled cells:** each zone is represented by C = 16 cells sampled from a generated field (`fields.py`), so the twin state is `(N_envs, Z, C)`. This keeps within-zone variability (TAW, emitter uniformity) and is fully vectorised. Training throughput is ~30k env-steps/s.
+- **Zone area follows from pump capacity:** drip zones are designed around their pump, so area = Q · H_max · eff / design capacity, with design capacity 5.5–10 mm/day. Below ~8 mm/day the zone is short of water at peak demand.
+- **The FAO-56 checkbook is capacity-limited under drip:** refilling RAW (~60 mm) takes far longer than one day's pump hours, so triggering exactly at RAW causes stress. The trigger fraction is therefore tuned on the validation years (as is the sensor threshold rule), so baselines are compared at their best.
+- **MPC** uses CEM (pop 64, 5 iters, 7-day horizon) on the twin's true state, with the same forecast as RL and a terminal value on the remaining soil deficit.
+- **Harvest is a true terminal state** (no bootstrap), not truncation.
+- **GPU twin** (`envs/irrigation_torch.py`): the same dynamics in PyTorch, used for training. It reaches ~2M env-steps/s at 16k farms on an RTX 5070 Ti, vs ~30k/s for the NumPy env. Farm structure comes from a pre-sampled pool of 20k farms; per-episode randomness (season, sowing date, outages, forecast and observation noise) is sampled on the GPU. `tests/test_torch_env.py` loads identical state into both envs and checks they agree step for step, through harvest. The NumPy env remains the reference and the evaluation env (exact common random numbers for baselines).
+- **PPO on the GPU twin:** 4096 farms × 32-step rollouts that bootstrap from V(s); the update, not the env, is now the bottleneck (~200k steps/s end to end). Config: `configs/train/ppo_v1_gpu.yaml`.
 
 ## 7. Risks
 

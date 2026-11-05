@@ -39,12 +39,19 @@ satellite · probes · weather · soil cards
 
 ## Status
 
-Early prototype. Current work is in [`DigitalTwin.ipynb`](notebooks/DigitalTwin.ipynb):
+**RL v1 (irrigation scheduler) is working in simulation.** See the [plan](docs/plans/rl-v1-irrigation.md) and the [latest results](docs/results/2026-11-04-ppo-v1.md).
 
-- **Synthetic field generation:** `generate_soil_moisture_map()` creates realistic soil-moisture grids from rotated Gaussian wet regions plus smoothed noise.
-- **Draft environment:** a first water-only `IrrigationEnv` (Gymnasium). Known issues are listed in [ARCH.md §13](docs/ARCH.md#13-prototype-gaps-from-digitaltwinipynb).
+- FAO-56 / FAO-33 twin for rabi maize in AP/Telangana (drip, one pump per zone), driven by 35 years of NASA POWER weather for 5 districts
+- CPU reference env + GPU twin (~2M env-steps/s on an RTX 5070 Ti)
+- Baselines: farmer practice, FAO-56 checkbook, sensor threshold, MPC, oracle MPC
+- PPO beats MPC on held-out 2020–2024 seasons: **+12 % water productivity at equal yield** (in the twin; AquaCrop validation is next)
 
-**Next:** see the [RL v1 plan](docs/plans/rl-v1-irrigation.md): FAO-56 twin for rabi maize, then `IrrigationScheduleEnv` (one pump per zone, drip), then baselines and MPC, then PPO.
+```bash
+python scripts/fetch_weather.py                                   # NASA POWER → data/raw/
+python scripts/train.py --config configs/train/ppo_v1_gpu.yaml --run runs/ppo_v1_gpu
+python scripts/evaluate.py --ckpt runs/ppo_v1_gpu/best.pt --forecast-noise 1
+python scripts/visualise.py --ckpt runs/ppo_v1_gpu/best.pt
+```
 
 ## Getting started
 
