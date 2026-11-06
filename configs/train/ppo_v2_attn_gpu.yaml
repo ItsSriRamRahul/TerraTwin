@@ -1,0 +1,36 @@
+# PPO v2: self-attention policy across zones (MHA by default; set n_kv_heads < n_heads for GQA).
+# Same curriculum and budget as ppo_v1_gpu.yaml, so runs are directly comparable.
+
+ppo:
+  engine: torch
+  pool_size: 20000
+  num_envs: 4096
+  num_steps: 32         # 131k transitions per update
+  gamma: 0.995
+  gae_lambda: 0.95
+  lr: 3.0e-4
+  update_epochs: 4
+  num_minibatches: 2    # 64k per minibatch (update cost is per-sample, not per-launch)
+  ent_coef: 0.005
+  hidden: 128
+  arch: attn
+  n_layers: 2
+  n_heads: 4
+  n_kv_heads: null      # null = MHA; 2 = GQA (2 query heads per K/V head)
+  device: cuda
+  eval_every: 25
+  log_every: 10
+
+base_env:
+  years: [1991, 2014]
+
+stages:
+  - name: s1_one_zone
+    steps: 20000000
+    env: {n_zones: 1}
+  - name: s2_multi_zone
+    steps: 120000000
+    env: {}
+  - name: s3_noisy_forecast
+    steps: 120000000
+    env: {forecast_noise: 1.0}

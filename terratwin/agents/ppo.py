@@ -19,7 +19,7 @@ from ..envs.irrigation import EnvConfig, IrrigationVecEnv
 from ..envs.irrigation_torch import TorchIrrigationVecEnv
 from ..eval.rollout import eval_env, run_season, summarise
 from ..twin.weather import WeatherBank
-from .scheduler_net import SchedulerNet, TorchPolicy, to_torch
+from .scheduler_net import TorchPolicy, build_net, to_torch
 
 
 @dataclass
@@ -37,6 +37,10 @@ class PPOConfig:
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     hidden: int = 128
+    arch: str = "mlp"  # "mlp" = pooled-context net, "attn" = self-attention across zones
+    n_layers: int = 2  # attn only
+    n_heads: int = 4  # attn only
+    n_kv_heads: int | None = None  # attn only; None = n_heads (MHA), fewer = GQA
     seed: int = 1
     device: str = "cuda"
     engine: str = "torch"  # "torch" = GPU twin, "numpy" = CPU reference twin
@@ -133,7 +137,11 @@ def train(stages: list[Stage], pc: PPOConfig, run_dir: Path, base_env: dict | No
         {"ppo": asdict(pc), "stages": [asdict(s) for s in stages], "base_env": base_env or {}}, indent=2))
 
     probe = IrrigationVecEnv(1, make_env_cfg(base_env or {}), bank)
-    net = SchedulerNet(probe.f_zone, probe.f_farm, probe.k, pc.hidden).to(device)
+    arch = {"arch": pc.arch, "hidden": pc.hidden}
+    if pc.arch == "attn":
+        arch.update(n_layers=pc.n_layers, n_heads=pc.n_heads, n_kv_heads=pc.n_kv_heads)
+    net = build_net(f_zone=probe.f_zone, f_farm=probe.f_farm, k=probe.k, **arch).to(device)
+    print(f"policy: {arch} | {sum(p.numel() for p in net.parameters()):,} params", flush=True)
     opt = torch.optim.Adam(net.parameters(), lr=pc.lr, eps=1e-5)
     total_steps = sum(s.steps for s in stages)
     batch = pc.num_envs * pc.num_steps
@@ -250,7 +258,7 @@ def train(stages: list[Stage], pc: PPOConfig, run_dir: Path, base_env: dict | No
                     writer.add_scalar(f"val/{k2}", v2, gstep)
                 print(f"   val: ret/ha {m['return_rs_ha']:.0f} | yield {m['rel_yield']:.3f} | "
                       f"water {m['water_m3_ha']:.0f} | wp {m['wp_kg_m3']:.2f}", flush=True)
-                ckpt = {"net": net.state_dict(), "dims": (probe.f_zone, probe.f_farm, probe.k, pc.hidden),
+                ckpt = {"net": net.state_dict(), "dims": (probe.f_zone, probe.f_farm, probe.k), "arch": arch,
                         "stage": stage.name, "step": gstep, "val": m}
                 torch.save(ckpt, run_dir / "last.pt")
                 if stage is stages[-1] and m["return_rs_ha"] > best:
@@ -264,6 +272,10 @@ def train(stages: list[Stage], pc: PPOConfig, run_dir: Path, base_env: dict | No
 
 def load_policy(path, device="cpu"):
     ck = torch.load(path, map_location=device, weights_only=False)
-    net = SchedulerNet(*ck["dims"]).to(device)
+    if "arch" in ck:
+        net = build_net(*ck["dims"], **ck["arch"])
+    else:  # v1 checkpoints: dims = (f_zone, f_farm, k, hidden), MLP net
+        net = build_net("mlp", *ck["dims"])
+    net = net.to(device)
     net.load_state_dict(ck["net"])
     return net, ck

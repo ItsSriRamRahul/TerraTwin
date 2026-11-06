@@ -14,14 +14,13 @@ from dataclasses import dataclass, field
 import gymnasium as gym
 import numpy as np
 
-from ..twin.crop import MAIZE_RABI, CropParams, adjusted_p, crop_curves
-from ..twin.params import FarmRanges, sample_farm, sample_power_hours
+from ..twin.crop import FLOWERING, KY_STAGE_NAMES, MAIZE_RABI, CropParams, adjusted_p, crop_curves
+from ..twin.params import FarmRanges, expected_power_hours, sample_farm, sample_power_hours
 from ..twin.water_balance import effective_rain, grow_roots, water_balance_step
 from ..twin.weather import WeatherBank
 from ..twin.yield_response import daily_yield_loss, relative_yield, stage_etc_totals
 
-N_STAGES = 5
-FLOWERING = 2
+N_STAGES = len(KY_STAGE_NAMES)
 
 
 @dataclass
@@ -48,6 +47,14 @@ class EnvConfig:
     n_zones: int | None = None  # fixed zone count (curriculum); None = sample from farm ranges
     forecast_noise: float = 0.0  # 0 = perfect forecast, 1 = realistic
     obs_noise: float = 0.0  # std of noise on observed depletion fraction
+    # What the policy/planner knows about power on future days:
+    #   "oracle"   = the realised hours, including unplanned outages (v1 behaviour; leaks the future)
+    #   "schedule" = the published schedule minus the mean outage (what a real farm can know)
+    # Today's realised hours are known in both modes (they set the action mask and the cap).
+    power_info: str = "oracle"
+    # Per-zone history appended to the zone features: for each of the last ``history_days`` days
+    # (most recent first), the observed depletion at the start of that day and the pump hours / 8.
+    history_days: int = 0
     fail_loss: float = 0.9  # terminate if farm relative-yield loss exceeds this
     farm: FarmRanges = field(default_factory=FarmRanges)
     prices: Prices = field(default_factory=Prices)
@@ -60,6 +67,10 @@ ZONE_FEATURES = [
     "refill_h/8", "valid",
 ]
 N_ZONE_F = len(ZONE_FEATURES)
+
+
+def n_zone_features(cfg: "EnvConfig") -> int:
+    return N_ZONE_F + 2 * cfg.history_days
 
 
 def n_farm_features(cfg: EnvConfig) -> int:
@@ -84,7 +95,7 @@ class IrrigationVecEnv:
         self.bank = full.subset(self.cfg.years, self.cfg.sites)
         self.levels = np.asarray(self.cfg.hours_levels, dtype=float)
         self.k = len(self.levels)
-        self.f_zone = N_ZONE_F
+        self.f_zone = n_zone_features(self.cfg)
         self.f_farm = n_farm_features(self.cfg)
         self._seed_seq = np.random.SeedSequence(seed)
         self._alloc()
@@ -100,6 +111,8 @@ class IrrigationVecEnv:
         self.kc, self.zr, self.ky, self.ky_ahead = f(N, T), f(N, T), f(N, T), f(N, T)
         self.stage = np.full((N, T), -1, int)
         self.et0, self.rain, self.power = f(N, T + F), f(N, T + F), f(N, T + F)
+        self.power_exp = f(N)
+        self.hist = f(N, Z, c.history_days, 2)
         self.fc_et0_mult, self.fc_rain_mult = np.ones((N, T, F)), np.ones((N, T, F))
         self.fc_rain_miss = np.zeros((N, T, F), bool)
         self.fc_rain_false = f(N, T, F)
@@ -138,6 +151,7 @@ class IrrigationVecEnv:
         self.et0[i] = self.bank.et0[s, off : off + T + F]
         self.rain[i] = self.bank.rain[s, off : off + T + F]
         self.power[i] = sample_power_hours(rng, farm.power_profile, T + F)
+        self.power_exp[i] = expected_power_hours(farm.power_profile)
         etc = self.kc[i] * self.et0[i, :T]
         self.etc_stage[i] = stage_etc_totals(etc[None], self.stage[i][None], N_STAGES)[0]
 
@@ -164,6 +178,7 @@ class IrrigationVecEnv:
         self.dr[i] = farm.init_dep_frac * self.taw[i]
         self.eta_stage[i] = 0.0
         self.last_h[i] = 0.0
+        self.hist[i] = 0.0
         self.cum_loss[i] = 0.0
         self.ym[i], self.max_inf[i], self.subsoil[i] = farm.ym_kg_ha, farm.max_infiltration, farm.subsoil_dep_frac
         self.n_sim[i], self.n_zones[i] = farm.max_simultaneous, z
@@ -205,6 +220,14 @@ class IrrigationVecEnv:
         rain_fc = np.where(self.fc_rain_miss[ar, tt], 0.0, rain_true * self.fc_rain_mult[ar, tt])
         return et0_fc, rain_fc + self.fc_rain_false[ar, tt]
 
+    def power_ahead(self, k: int) -> np.ndarray:
+        """(N,) power hours the agent can expect on day t+k. k = 0 is today (always realised)."""
+        if k == 0 or self.cfg.power_info == "oracle":
+            return self._row(self.power, k)
+        if self.cfg.power_info == "schedule":
+            return self.power_exp.copy()
+        raise ValueError(f"unknown power_info {self.cfg.power_info!r}")
+
     def max_hours_today(self):
         """Per-zone feasible hours today: min(borewell limit, power window). (N, Z)"""
         p = self._row(self.power)[:, None]
@@ -241,7 +264,10 @@ class IrrigationVecEnv:
             self.area, mmh / 2.0, self.hmax / 8.0, self.last_h / 8.0, self.cum_loss,
             np.clip(np.clip(dep_mean, 0, 1) * taw_mean / np.maximum(mmh, 1e-3) / 8.0, 0, 3),
             self.valid.astype(float),
-        ], axis=-1) * self.valid[..., None]
+        ], axis=-1)
+        if c.history_days:
+            zf = np.concatenate([zf, self.hist.reshape(N, Z, -1)], -1)
+        zf = zf * self.valid[..., None]
 
         pw = self.power
         pr = c.prices
@@ -249,7 +275,7 @@ class IrrigationVecEnv:
             np.stack([self.t / self.season_len, self.season_len / 150.0,
                       self._row(pw) / 24.0,
                       self.n_sim * self._row(pw) / (24.0 * Z)], -1),
-            np.stack([self._row(pw, k) / 24.0 for k in (1, 2, 3)], -1),
+            np.stack([self.power_ahead(k) / 24.0 for k in (1, 2, 3)], -1),
             et0_fc / 8.0,
             np.log1p(rain_fc) / 3.0,
             (self.n_zones / Z)[:, None],
@@ -285,6 +311,9 @@ class IrrigationVecEnv:
         ar = np.arange(N)
         t = self.t.copy()
         pr = c.prices
+        if c.history_days:  # what the agent saw this morning (same as obs["zones"][..., 0])
+            dep_seen = np.clip((self.dr / np.maximum(self.taw, 1e-9)).mean(-1)
+                               + self.obs_eps[ar, np.minimum(t, c.t_max - 1)], 0, 1.2)
 
         # 1. Decode + enforce constraints
         action = np.asarray(action, dtype=int).reshape(N, c.z_max)
@@ -354,6 +383,9 @@ class IrrigationVecEnv:
         a["energy_rs"] += energy_rs
         a["dp_rs"] += dp_rs
         self.last_h = hours
+        if c.history_days:
+            today = np.stack([dep_seen, hours / 8.0], -1)[:, :, None]  # (N, Z, 1, 2)
+            self.hist = np.concatenate([today, self.hist[:, :, :-1]], 2)
         self.t += 1
 
         # 7. Termination: harvest, or crop failure

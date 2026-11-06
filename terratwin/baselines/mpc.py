@@ -9,7 +9,8 @@ Plan cost = yield loss + water + energy + deep percolation (₹), plus a termina
 on the soil-water deficit left at the end of the horizon (valued at the cost of pumping
 it back), so the planner does not drain the soil for free just beyond its horizon.
 
-``oracle=True`` replaces the forecast with the true future weather (an upper bound).
+``oracle=True`` replaces the forecast with the true future weather and power (an upper bound).
+Otherwise future power follows ``EnvConfig.power_info``.
 
 Note: MPC reads the twin's true state (soil depletion per cell, parameters). That is
 generous, and appropriate for the fully observed curriculum stages.
@@ -51,9 +52,17 @@ class MPC:
         return dict(
             et0=et0, rain=rain, kc=kc, zr=take(env.zr), ky=np.where(alive, take(env.ky), 0.0),
             stage=np.maximum(take(env.stage), 0),
-            power=np.take_along_axis(env.power, days, 1), alive=alive,
+            power=self._power(env, days), alive=alive,
             beyond=(env.t + H) < env.season_len,
         )
+
+    def _power(self, env: IrrigationVecEnv, days):
+        """Power hours over the horizon: today's realised hours, then what ``power_info`` allows.
+        The oracle planner always sees the realised future (an upper bound)."""
+        real = np.take_along_axis(env.power, days, 1)
+        if self.oracle or env.cfg.power_info == "oracle":
+            return real
+        return np.concatenate([real[:, :1], np.repeat(env.power_exp[:, None], days.shape[1] - 1, 1)], 1)
 
     def _cost(self, env: IrrigationVecEnv, hrs, inp):
         """hrs: (N, P, H, Z) → cost (N, P) in ₹."""

@@ -19,16 +19,13 @@ import numpy as np
 import torch
 
 from ..twin.params import sample_farm
+from ..twin.params import POWER_PROFILES
 from ..twin.weather import WeatherBank
-from .irrigation import FLOWERING, N_STAGES, N_ZONE_F, EnvConfig, n_farm_features
+from .irrigation import FLOWERING, N_STAGES, EnvConfig, n_farm_features, n_zone_features
 
-POWER_PROFILES = {  # base hours, P(cut), cut range — keep in sync with twin.params.sample_power_hours
-    "ts_24h": (24.0, 0.15, 2.0, 10.0),
-    "ap_9h": (9.0, 0.25, 1.0, 4.0),
-}
 
 STATE = [  # attributes copied by ``load_state_from`` (for equivalence tests)
-    "t", "season_len", "kc", "zr", "ky", "ky_ahead", "stage", "et0", "rain", "power",
+    "t", "season_len", "kc", "zr", "ky", "ky_ahead", "stage", "et0", "rain", "power", "power_exp", "hist",
     "fc_et0_mult", "fc_rain_mult", "fc_rain_miss", "fc_rain_false", "obs_eps", "etc_stage",
     "valid", "area", "q", "hmax", "kw", "eff", "last_h", "cum_loss", "taw_per_m", "unif",
     "dr", "taw", "eta_stage", "ym", "max_inf", "subsoil", "n_sim", "n_zones",
@@ -51,7 +48,7 @@ class TorchIrrigationVecEnv:
         self.gen.manual_seed(seed)
         self.levels = self._t(self.cfg.hours_levels)
         self.k = len(self.cfg.hours_levels)
-        self.f_zone = N_ZONE_F
+        self.f_zone = n_zone_features(self.cfg)
         self.f_farm = n_farm_features(self.cfg)
         c = self.cfg.crop
         self._stage_days = self._t(c.stage_days)
@@ -118,6 +115,7 @@ class TorchIrrigationVecEnv:
         self.kc, self.zr, self.ky, self.ky_ahead = z(N, T), z(N, T), z(N, T), z(N, T)
         self.stage = torch.full((N, T), -1, dtype=L, device=self.dev)
         self.et0, self.rain, self.power = z(N, T + F), z(N, T + F), z(N, T + F)
+        self.power_exp = z(N)
         self.fc_et0_mult, self.fc_rain_mult = z(N, T, F) + 1, z(N, T, F) + 1
         self.fc_rain_miss = torch.zeros((N, T, F), dtype=torch.bool, device=self.dev)
         self.fc_rain_false = z(N, T, F)
@@ -126,6 +124,7 @@ class TorchIrrigationVecEnv:
         self.valid = torch.zeros((N, Z), dtype=torch.bool, device=self.dev)
         self.area, self.q, self.hmax, self.kw, self.eff = z(N, Z), z(N, Z), z(N, Z), z(N, Z), z(N, Z)
         self.last_h, self.cum_loss = z(N, Z), z(N, Z)
+        self.hist = z(N, Z, self.cfg.history_days, 2)
         self.taw_per_m, self.unif = z(N, Z, C) + 1, z(N, Z, C) + 1
         self.dr, self.taw = z(N, Z, C), z(N, Z, C) + 1
         self.eta_stage = z(N, Z, C, N_STAGES)
@@ -191,6 +190,7 @@ class TorchIrrigationVecEnv:
         cut = torch.where(self._rand((k, T + F)) < prof[:, 1:2],
                           prof[:, 2:3] + self._rand((k, T + F)) * (prof[:, 3:4] - prof[:, 2:3]), 0.0)
         self.power[idx] = (prof[:, 0:1] - cut).clamp(min=0.0)
+        self.power_exp[idx] = prof[:, 0] - prof[:, 1] * 0.5 * (prof[:, 2] + prof[:, 3])
 
         nz = c.forecast_noise
         lead = torch.arange(F, device=self.dev, dtype=self.dt)[None, None]
@@ -205,6 +205,7 @@ class TorchIrrigationVecEnv:
         self.dr[idx] = self._u(fr.init_depletion_frac, (k,))[:, None, None] * self.taw[idx]
         self.eta_stage[idx] = 0.0
         self.last_h[idx] = 0.0
+        self.hist[idx] = 0.0
         self.cum_loss[idx] = 0.0
         self.ym[idx] = self._u(fr.ym_kg_ha, (k,))
         self.max_inf[idx] = self._u(fr.max_infiltration_mm, (k,))
@@ -243,6 +244,14 @@ class TorchIrrigationVecEnv:
         rain_fc = torch.where(self.fc_rain_miss[self.arN, tt], 0.0, rain_true * self.fc_rain_mult[self.arN, tt])
         return et0_fc, rain_fc + self.fc_rain_false[self.arN, tt]
 
+    def power_ahead(self, k: int):
+        """(N,) power hours the agent can expect on day t+k (see ``EnvConfig.power_info``)."""
+        if k == 0 or self.cfg.power_info == "oracle":
+            return self._row(self.power, k)
+        if self.cfg.power_info == "schedule":
+            return self.power_exp.clone()
+        raise ValueError(f"unknown power_info {self.cfg.power_info!r}")
+
     def max_hours_today(self):
         p = self._row(self.power)[:, None]
         return torch.where(self.valid, torch.minimum(self.hmax, p), 0.0)
@@ -276,12 +285,15 @@ class TorchIrrigationVecEnv:
             self.area, mmh / 2.0, self.hmax / 8.0, self.last_h / 8.0, self.cum_loss,
             (dep_mean.clamp(0, 1) * taw_mean / mmh.clamp(min=1e-3) / 8.0).clamp(0, 3),
             self.valid.to(self.dt),
-        ], -1) * self.valid[..., None]
+        ], -1)
+        if c.history_days:
+            zf = torch.cat([zf, self.hist.reshape(N, Z, -1)], -1)
+        zf = zf * self.valid[..., None]
         pw = self.power
         ff = torch.cat([
             torch.stack([self.t / self.season_len, self.season_len / 150.0, self._row(pw) / 24.0,
                          self.n_sim * self._row(pw) / (24.0 * Z)], -1),
-            torch.stack([self._row(pw, k) / 24.0 for k in (1, 2, 3)], -1),
+            torch.stack([self.power_ahead(k) / 24.0 for k in (1, 2, 3)], -1),
             et0_fc / 8.0,
             torch.log1p(rain_fc) / 3.0,
             (self.n_zones / Z)[:, None],
@@ -308,6 +320,9 @@ class TorchIrrigationVecEnv:
     def step(self, action: torch.Tensor):
         c, pr, ar = self.cfg, self.cfg.prices, self.arN
         t = self.t.clone()
+        if c.history_days:
+            dep_seen = ((self.dr / self.taw.clamp(min=1e-9)).mean(-1)
+                        + self.obs_eps[ar, t.clamp(max=c.t_max - 1)]).clamp(0, 1.2)
         action = torch.as_tensor(action, device=self.dev).long().reshape(self.n, c.z_max)
 
         req = self.levels[action.clamp(0, self.k - 1)] * self.valid
@@ -370,6 +385,9 @@ class TorchIrrigationVecEnv:
         a["energy_rs"] += energy_rs
         a["dp_rs"] += dp_rs
         self.last_h = hours.clone()  # clone: reset of finished farms must not alter info['hours']
+        if c.history_days:
+            today = torch.stack([dep_seen, hours / 8.0], -1)[:, :, None]
+            self.hist = torch.cat([today, self.hist[:, :, :-1]], 2)
         self.t = self.t + 1
 
         farm_loss = (self.area * self.cum_loss).sum(1) / tot_area

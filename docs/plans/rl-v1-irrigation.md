@@ -118,15 +118,20 @@ Raw downloads go in `data/raw/` (gitignored) and are re-created with `scripts/fe
 **Action:** `MultiDiscrete([K] * Z_max)` with hours ∈ `{0, 1, 2, 3, 4, 6, 8}` (K = 7).
 v2 adds a per-zone fertigation level, giving `(hours, N_dose)`.
 
-**Reward (₹/day; normalised during training):**
+**Reward (₹/day; divided by farm area × 1000 → thousand ₹/ha; then scaled by the running return std in PPO):**
 ```
-r_t = − price · Ym · Σ_z area_z · Ky_stage · (1 − ETa/ETc)_z / T_stage   # yield loss today
-      − c_water  · m³ pumped                                            # groundwater shadow price
-      − c_energy · kWh                                                  # social cost even if power is free
+r_t = − price · Ym · Σ_z area_z · Ky_s · (ETc_t − ETa_z,t) / ΣETc_s   # yield lost today (FAO-33, additive daily share)
+      − c_water  · m³ pumped                                          # groundwater shadow price
+      − c_energy · kWh                                                # social cost even if power is free
       − c_dp     · m³ deep percolation
-      − c_infeas · infeasible request
-r_T += 0  (all value is already in the shaped terms; terminal relative yield is logged)
+      − c_infeas · pump-hours requested beyond the power cap
+r_T += price · Ym · Σ_z area_z · (Ya/Ym_z − (1 − Σ_t loss_z,t))       # terminal correction to the multiplicative FAO-33 yield
 ```
+`s` is the FAO-33 stage of day t: vegetative (Ky 0.4, incl. establishment), flowering (1.5), yield formation (0.5), ripening (0.2).
+With the correction, the season return is exactly −(lost yield value + water + energy + DP + infeasibility costs).
+Establishment is not a separate Ky stage: its tiny ΣETc made a 1 mm deficit cost more than at flowering (1.8 % vs 1.3 % of yield),
+and PPO v1 learned to keep seedlings at field capacity.
+
 Default prices/weights live in `Prices` (`terratwin/envs/irrigation.py`): maize ₹24/kg, water ₹5/m³, energy ₹7/kWh, deep percolation ₹2/m³. They are fixed in v1. Conditioning the policy on the weights (for the app's slider) comes in Phase 4b.
 
 **Episode:** reset samples the farm, zones, soil, pumps, sowing date (Oct 15 – Nov 30), weather year (from the split) and twin parameters. The episode is truncated at harvest and terminated if the crop fails.
@@ -168,9 +173,10 @@ Each phase ends with tests passing and a short entry in TODO.md.
 - [ ] Curriculum stages 4–5: (4) noisy depletion estimates + GRU → (5) shared aquifer and full randomisation
 - [x] Logging: TensorBoard (episode metrics + losses); checkpoints saved with their config
 - [x] **Milestone check vs MPC** (§1): met in the FAO-56 twin (+12 % WP, equal yield, +₹2.3k/ha). Caveats are in the results doc; a stronger MPC is needed to confirm.
-- [ ] Strengthen MPC (horizon, CEM budget, stage-aware terminal value) and re-check the milestone
-- [ ] Fix early-season over-irrigation (deep percolation): tune `dp_rs_per_m3` or add an early-stage feature
-- [ ] 4b: condition the policy on the reward weights; attention across zones if MLP sharing plateaus
+- [ ] Strengthen MPC (horizon, CEM budget, stage-aware terminal value) and re-check the milestone → [Phase 2 plan §3B](rl-phase2-realism.md)
+- [x] Fix early-season over-irrigation: merged the establishment Ky stage into vegetative (its tiny ΣETc over-penalised seedling deficits); retrain pending → [Phase 2 plan §2](rl-phase2-realism.md)
+- [ ] 4b: condition the policy on the reward weights
+- [x] Attention across zones (`AttnSchedulerNet`, MHA/GQA); evaluation pending → [Phase 2 plan §4](rl-phase2-realism.md)
 
 ### Phase 5: validation + robustness
 - [ ] Re-run the best PPO and the baselines on **AquaCrop** for the same seasons

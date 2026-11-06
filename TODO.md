@@ -11,6 +11,9 @@ The task list for v1 is kept in **[docs/plans/rl-v1-irrigation.md §6](docs/plan
 2. `IrrigationScheduleEnv` (one pump per zone, drip)
 3. Baselines + MPC + evaluation harness
 4. PPO → **milestone: beat MPC on water productivity at equal yield**
+
+**Next: [RL Phase 2](docs/plans/rl-phase2-realism.md):** realistic information (power/soil/forecasts), a strong MPC, shared borewell + valves, tighter constraints; then GPU runs E0–E5.
+
 5. AquaCrop validation + robustness
 6. v2: N fertigation
 
