@@ -1,0 +1,48 @@
+# Phase 2 PPO, attention policy, from scratch, sized for a Colab T4 (16 GB, CUDA).
+# Same curriculum and step budget as ppo_v2_attn_gpu.yaml, so runs stay comparable.
+# Partial Phase 2: only A1 (power forecasts from the schedule) is on. History features,
+# realistic soil state for MPC, persistent forecast errors and the shared pump are not in yet.
+#
+# Run (from repo root, on the T4):
+#   python scripts/train.py --config configs/train/ppo_p2_t4.yaml --run runs/ppo_p2_t4 --profile --gpu-rate 0
+# Resume after a disconnect (needs runs/ppo_p2_t4/resume.pt):
+#   python scripts/train.py --config configs/train/ppo_p2_t4.yaml --run runs/ppo_p2_t4 --resume
+# Smoke test first: add --scale 0.01
+# If CUDA out-of-memory: halve num_envs and pool_size.
+
+ppo:
+  engine: torch
+  pool_size: 20000
+  num_envs: 4096
+  num_steps: 32         # 131k transitions per update
+  gamma: 0.995
+  gae_lambda: 0.95
+  lr: 3.0e-4
+  update_epochs: 4
+  num_minibatches: 8    # 16k per minibatch, fits a T4's 16 GB with attention
+  ent_coef: 0.005
+  hidden: 128
+  arch: attn
+  n_layers: 2
+  n_heads: 4
+  n_kv_heads: null      # MHA
+  device: cuda
+  amp: "off"
+  eval_every: 25
+  log_every: 10
+  patience: 0
+
+base_env:
+  years: [1991, 2014]
+  power_info: schedule  # A1: forecasts use the power schedule, not realised outages
+
+stages:
+  - name: s1_one_zone
+    steps: 20000000
+    env: {n_zones: 1}
+  - name: s2_multi_zone
+    steps: 120000000
+    env: {}
+  - name: s3_noisy_forecast
+    steps: 120000000
+    env: {forecast_noise: 1.0}
