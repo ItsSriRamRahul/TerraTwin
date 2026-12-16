@@ -1,0 +1,116 @@
+# Frozen test manifest (Phase 3, D6). Written by scripts/audit_mix.py; do not edit by hand.
+# manifest_sha256_16: 3ec0b91c725acc91
+split: test
+years:
+- 2020
+- 2024
+sites:
+- anantapur
+- karimnagar
+- kurnool
+- nizamabad
+- warangal
+n_farm_seeds: 40
+farm_seed_base: 12345
+farm_seasons: 1000
+seasons:
+- site: karimnagar
+  sowing_year: 2020
+  rain_mm: 216.6
+  drought: false
+- site: karimnagar
+  sowing_year: 2021
+  rain_mm: 169.9
+  drought: true
+- site: karimnagar
+  sowing_year: 2022
+  rain_mm: 210.0
+  drought: false
+- site: karimnagar
+  sowing_year: 2023
+  rain_mm: 162.1
+  drought: true
+- site: karimnagar
+  sowing_year: 2024
+  rain_mm: 217.1
+  drought: false
+- site: nizamabad
+  sowing_year: 2020
+  rain_mm: 218.1
+  drought: false
+- site: nizamabad
+  sowing_year: 2021
+  rain_mm: 115.4
+  drought: true
+- site: nizamabad
+  sowing_year: 2022
+  rain_mm: 275.6
+  drought: false
+- site: nizamabad
+  sowing_year: 2023
+  rain_mm: 169.5
+  drought: true
+- site: nizamabad
+  sowing_year: 2024
+  rain_mm: 293.3
+  drought: false
+- site: warangal
+  sowing_year: 2020
+  rain_mm: 267.2
+  drought: false
+- site: warangal
+  sowing_year: 2021
+  rain_mm: 166.9
+  drought: true
+- site: warangal
+  sowing_year: 2022
+  rain_mm: 224.3
+  drought: false
+- site: warangal
+  sowing_year: 2023
+  rain_mm: 180.4
+  drought: false
+- site: warangal
+  sowing_year: 2024
+  rain_mm: 221.9
+  drought: false
+- site: anantapur
+  sowing_year: 2020
+  rain_mm: 486.1
+  drought: false
+- site: anantapur
+  sowing_year: 2021
+  rain_mm: 452.3
+  drought: false
+- site: anantapur
+  sowing_year: 2022
+  rain_mm: 328.8
+  drought: false
+- site: anantapur
+  sowing_year: 2023
+  rain_mm: 215.3
+  drought: false
+- site: anantapur
+  sowing_year: 2024
+  rain_mm: 472.6
+  drought: false
+- site: kurnool
+  sowing_year: 2020
+  rain_mm: 281.6
+  drought: false
+- site: kurnool
+  sowing_year: 2021
+  rain_mm: 236.9
+  drought: false
+- site: kurnool
+  sowing_year: 2022
+  rain_mm: 295.5
+  drought: false
+- site: kurnool
+  sowing_year: 2023
+  rain_mm: 220.2
+  drought: false
+- site: kurnool
+  sowing_year: 2024
+  rain_mm: 283.3
+  drought: false

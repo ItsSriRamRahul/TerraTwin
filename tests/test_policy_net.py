@@ -16,7 +16,8 @@ def _obs(B=4, n_valid=(3, 8, 1, 5), seed=0):
     for b, n in enumerate(n_valid):
         zmask[b, :n] = 1
     amask = torch.ones(B, Z, K, dtype=torch.bool)
-    amask[zmask == 0, 1:] = False  # padded zones may only pick "0 h"
+    # padded zones may only pick "0 h" (explicit mask: boolean-index + slice assignment differs across torch versions)
+    amask[..., 1:] &= (zmask[..., None] > 0)
     return {
         "zones": torch.randn(B, Z, F_ZONE, generator=g) * zmask[..., None],
         "farm": torch.randn(B, F_FARM, generator=g),

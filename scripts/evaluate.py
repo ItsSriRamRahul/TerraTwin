@@ -20,6 +20,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import yaml
 
 from terratwin.agents.ppo import load_policy
 from terratwin.agents.scheduler_net import TorchPolicy
@@ -28,6 +29,7 @@ from terratwin.baselines.rules import FAO56Checkbook, FarmerFixed, NoIrrigation,
 from terratwin.envs.irrigation import EnvConfig
 from terratwin.eval.rollout import eval_env, run_season, summarise
 from terratwin.twin.weather import WeatherBank
+from terratwin.device import resolve_device
 
 VAL, TEST = (2015, 2019), (2020, 2024)
 COLS = [("return_rs_ha", "net ₹/ha", "{:,.0f}"), ("rel_yield", "rel. yield", "{:.3f}"),
@@ -61,7 +63,16 @@ def main():
     ap.add_argument("--seeds", type=int, default=4, help="farm seeds per test season")
     ap.add_argument("--no-mpc", action="store_true")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--manifest", default=None,
+                    help="frozen test manifest (configs/eval/test_manifest.yaml); sets sites, farm seeds and seed base")
     args = ap.parse_args()
+
+    seed_base, expect_n = 12345, None
+    if args.manifest:
+        man = yaml.safe_load(Path(args.manifest).read_text())
+        assert tuple(man["years"]) == TEST, "manifest years must match TEST"
+        args.sites, args.seeds = man["sites"], man["n_farm_seeds"]
+        seed_base, expect_n = man["farm_seed_base"], man["farm_seasons"]
 
     bank = WeatherBank.load()
     base = {"forecast_noise": args.forecast_noise, "sites": args.sites}
@@ -75,12 +86,14 @@ def main():
     policies = [NoIrrigation(), FarmerFixed(), fao, thr]
     if not args.no_mpc:
         policies += [MPC(), MPC(oracle=True)]
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = str(resolve_device("auto"))
     for p in args.ckpt:
         net, ck = load_policy(p, device)
         policies.append(TorchPolicy(net, device, name=f"ppo:{Path(p).parent.name}/{Path(p).stem}"))
 
-    env, opt = eval_env(EnvConfig(**{**base, "years": TEST}), bank, args.seeds)
+    env, opt = eval_env(EnvConfig(**{**base, "years": TEST}), bank, args.seeds, seed=seed_base)
+    if expect_n is not None:
+        assert env.n == expect_n, f"manifest says {expect_n} farm-seasons, got {env.n}"
     rows, raw = [], {}
     for pol in policies:
         t1 = time.time()

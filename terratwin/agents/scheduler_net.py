@@ -59,6 +59,8 @@ class SchedulerNet(nn.Module):
 
     def act(self, obs, action=None, deterministic=False):
         logits, value = self(obs)
+        # fp32 outputs even under bf16 autocast: log-probs and values must not lose precision
+        logits, value = logits.float(), value.float()
         dist = Categorical(logits=logits)
         if action is None:
             action = logits.argmax(-1) if deterministic else dist.sample()

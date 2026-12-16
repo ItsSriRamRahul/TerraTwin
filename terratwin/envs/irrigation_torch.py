@@ -15,12 +15,16 @@ Differences from the NumPy env (by design):
 
 from __future__ import annotations
 
+import hashlib
+import json
+from dataclasses import asdict
+
 import numpy as np
 import torch
 
 from ..twin.params import sample_farm
 from ..twin.params import POWER_PROFILES
-from ..twin.weather import WeatherBank
+from ..twin.weather import WeatherBank, cache_dir
 from .irrigation import FLOWERING, N_STAGES, EnvConfig, n_farm_features, n_zone_features
 
 
@@ -34,8 +38,10 @@ STATE = [  # attributes copied by ``load_state_from`` (for equivalence tests)
 
 class TorchIrrigationVecEnv:
     def __init__(self, num_envs: int, cfg: EnvConfig | None = None, bank: WeatherBank | None = None,
-                 device: str | torch.device = "cuda", seed: int = 0, pool_size: int = 20000):
+                 device: str | torch.device = "cuda", seed: int = 0, pool_size: int = 20000,
+                 autoreset: bool = True):
         self.cfg = cfg or EnvConfig()
+        self.autoreset = autoreset  # False: finished farms stay finished (GRPO episode batches)
         self.n = num_envs
         self.dev = torch.device(device)
         self.dt = torch.float32
@@ -64,7 +70,9 @@ class TorchIrrigationVecEnv:
 
     # ------------------------------------------------------------------ utils
     def _t(self, x, dtype=None):
-        return torch.as_tensor(np.asarray(x), dtype=dtype or self.dt, device=self.dev)
+        # torch.tensor copies; as_tensor can alias a NumPy array on CPU, so a later
+        # NumPy step would silently change this env's state.
+        return torch.tensor(np.asarray(x), dtype=dtype or self.dt, device=self.dev)
 
     def _u(self, lo_hi, shape):
         lo, hi = lo_hi
@@ -81,6 +89,31 @@ class TorchIrrigationVecEnv:
 
     # ------------------------------------------------------------------ setup
     def _build_pool(self, size: int, seed: int):
+        arrs = self._load_or_sample_pool(size, seed)
+        self.pool = {k: self._t(v, torch.bool if v.dtype == bool else None) for k, v in arrs.items()
+                     if k not in ("n_sim", "n_zones")}
+        self.pool["n_sim"] = self._t(arrs["n_sim"], torch.long)
+        self.pool["n_zones"] = self._t(arrs["n_zones"], torch.long)
+        self.pool_size = size
+
+    def _load_or_sample_pool(self, size: int, seed: int) -> dict[str, np.ndarray]:
+        """Farm structures are sampled on the CPU (slow Python loop), so the pool is cached
+        per (farm ranges, zones, cells, seed, size). Same inputs give the same pool."""
+        c = self.cfg
+        key_src = json.dumps({"farm": asdict(c.farm), "n_zones": c.n_zones, "z": c.z_max,
+                              "cells": c.cells_per_zone, "seed": seed, "size": size,
+                              "v": "pool-1"}, sort_keys=True, default=str)
+        key = hashlib.sha256(key_src.encode()).hexdigest()[:16]
+        path = cache_dir() / "farm_pools" / f"farms_{seed}_{size}_{key}.npz"
+        if path.exists():
+            with np.load(path) as z:
+                return {k: z[k] for k in z.files}
+        arrs = self._sample_pool(size, seed)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, **arrs)
+        return arrs
+
+    def _sample_pool(self, size: int, seed: int) -> dict[str, np.ndarray]:
         c = self.cfg
         Z, C = c.z_max, c.cells_per_zone
         rng = np.random.default_rng(seed + 7919)
@@ -100,10 +133,8 @@ class TorchIrrigationVecEnv:
             taw[i, :z] = f.taw_per_m
             unif[i, :z] = f.uniformity
             n_sim[i], n_zones[i] = f.max_simultaneous, z
-        self.pool = {k: self._t(v) for k, v in zone.items()}
-        self.pool.update(valid=self._t(valid, torch.bool), taw_per_m=self._t(taw), unif=self._t(unif),
-                         n_sim=self._t(n_sim, torch.long), n_zones=self._t(n_zones, torch.long))
-        self.pool_size = size
+        return {**zone, "valid": valid, "taw_per_m": taw, "unif": unif,
+                "n_sim": n_sim, "n_zones": n_zones}
 
     def _alloc(self):
         c = self.cfg
@@ -225,7 +256,7 @@ class TorchIrrigationVecEnv:
         for name in STATE:
             v = getattr(np_env, name)
             cur = getattr(self, name)
-            setattr(self, name, torch.as_tensor(v, device=self.dev).to(cur.dtype))
+            setattr(self, name, torch.tensor(np.asarray(v), device=self.dev, dtype=cur.dtype))  # copy, see _t
         for k in self.acc:
             self.acc[k] = self._t(np_env.acc[k])
 
@@ -407,8 +438,8 @@ class TorchIrrigationVecEnv:
             a["reward_rs"] += reward_rs
             info["final"] = self._metrics(rel, failed)
             info["final_mask"] = done
-            idx = done.nonzero().squeeze(1)
-            self._reset_idx(idx)
+            if self.autoreset:
+                self._reset_idx(done.nonzero().squeeze(1))
         else:
             a["reward_rs"] += reward_rs
         reward = reward_rs / (tot_area * 1000.0)

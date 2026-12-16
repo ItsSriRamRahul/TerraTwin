@@ -4,11 +4,12 @@ import numpy as np
 import pytest
 import torch
 
+from terratwin.device import resolve_device
 from terratwin.envs.irrigation import EnvConfig, IrrigationVecEnv
 from terratwin.envs.irrigation_torch import TorchIrrigationVecEnv
 from terratwin.twin.weather import WeatherBank
 
-DEV = "cuda" if torch.cuda.is_available() else "cpu"
+DEV = str(resolve_device("auto"))  # cuda, else mps, else cpu
 
 
 @pytest.fixture(scope="module")
