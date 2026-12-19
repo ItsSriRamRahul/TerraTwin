@@ -451,8 +451,9 @@ def train(stages: list[Stage], pc: PPOConfig, run_dir: Path, base_env: dict | No
 
 def load_policy(path, device="cpu"):
     ck = torch.load(path, map_location=device, weights_only=False)
-    if "arch" in ck:
-        net = build_net(*ck["dims"], **ck["arch"])
+    if "arch" in ck:  # dims = (f_zone, f_farm, k); arch = {"arch": name, "hidden": ..., ...}
+        kw = dict(ck["arch"])
+        net = build_net(kw.pop("arch"), *ck["dims"], **kw)
     else:  # v1 checkpoints: dims = (f_zone, f_farm, k, hidden), MLP net
         net = build_net("mlp", *ck["dims"])
     net = net.to(device)

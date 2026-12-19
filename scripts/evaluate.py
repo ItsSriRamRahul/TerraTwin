@@ -27,6 +27,7 @@ from terratwin.agents.scheduler_net import TorchPolicy
 from terratwin.baselines.mpc import MPC
 from terratwin.baselines.rules import FAO56Checkbook, FarmerFixed, NoIrrigation, SensorThreshold
 from terratwin.envs.irrigation import EnvConfig
+from terratwin.twin.nitrogen import NParams
 from terratwin.eval.rollout import eval_env, run_season, summarise
 from terratwin.twin.weather import WeatherBank
 from terratwin.device import resolve_device
@@ -36,7 +37,16 @@ COLS = [("return_rs_ha", "net ₹/ha", "{:,.0f}"), ("rel_yield", "rel. yield", "
         ("yield_kg_ha", "yield kg/ha", "{:,.0f}"), ("irr_mm", "irrig. mm", "{:.0f}"),
         ("wp_kg_m3", "WP kg/m³", "{:.2f}"), ("pump_h_ha", "pump-h/ha", "{:.0f}"),
         ("dp_frac", "DP frac", "{:.3f}"), ("stress_days_flowering", "stress d @flower", "{:.1f}"),
-        ("failed", "fail", "{:.2f}")]
+        ("failed", "fail", "{:.2f}"),
+        ("n_kg_ha", "N applied kg/ha", "{:.0f}"), ("n_leach_kg_ha", "N leached kg/ha", "{:.1f}")]
+
+
+def ckpt_uses_nitrogen(path) -> bool:
+    """True if the checkpoint's run (``config.json`` next to it) was trained with nitrogen."""
+    cfg_path = Path(path).parent / "config.json"
+    if not cfg_path.exists():
+        return False
+    return bool(json.loads(cfg_path.read_text()).get("base_env", {}).get("nitrogen"))
 
 
 def tune(make, grid, cfg, bank, seeds):
@@ -63,6 +73,8 @@ def main():
     ap.add_argument("--seeds", type=int, default=4, help="farm seeds per test season")
     ap.add_argument("--no-mpc", action="store_true")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--nitrogen", action="store_true",
+                    help="evaluate with v2 nitrogen fertigation (set automatically if a checkpoint was trained with it)")
     ap.add_argument("--manifest", default=None,
                     help="frozen test manifest (configs/eval/test_manifest.yaml); sets sites, farm seeds and seed base")
     args = ap.parse_args()
@@ -74,8 +86,16 @@ def main():
         args.sites, args.seeds = man["sites"], man["n_farm_seeds"]
         seed_base, expect_n = man["farm_seed_base"], man["farm_seasons"]
 
+    # The action space depends on nitrogen (v1: hours only, v2: hours x N dose), so every policy
+    # must be evaluated in the environment it was trained in.
+    ck_nitro = {p: ckpt_uses_nitrogen(p) for p in args.ckpt}
+    use_n = args.nitrogen or any(ck_nitro.values())
+    if any(v != use_n for v in ck_nitro.values()):
+        raise SystemExit(f"checkpoints disagree on nitrogen: {ck_nitro}; evaluate them separately")
+
     bank = WeatherBank.load()
-    base = {"forecast_noise": args.forecast_noise, "sites": args.sites}
+    base = {"forecast_noise": args.forecast_noise, "sites": args.sites,
+            "nitrogen": NParams() if use_n else None}
     t0 = time.time()
 
     fao, fao_g = tune(FAO56Checkbook, [(f,) for f in (0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.8)], base, bank, 2)

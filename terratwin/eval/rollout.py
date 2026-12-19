@@ -44,5 +44,6 @@ def run_season(policy, env: IrrigationVecEnv, options: dict) -> dict[str, np.nda
 
 def summarise(m: dict[str, np.ndarray]) -> dict[str, float]:
     keys = ["rel_yield", "yield_kg_ha", "irr_mm", "water_m3_ha", "wp_kg_m3", "pump_h_ha",
-            "dp_frac", "stress_days_flowering", "return_rs_ha", "profit_rs_ha", "failed"]
+            "dp_frac", "stress_days_flowering", "return_rs_ha", "profit_rs_ha", "failed",
+            "n_kg_ha", "n_leach_kg_ha"]  # N metrics are 0 for v1 (water-only) runs
     return {k: float(np.mean(m[k])) for k in keys}

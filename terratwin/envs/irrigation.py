@@ -38,8 +38,10 @@ class Prices:
     # Fertilizer (v2 N fertigation; not used by the v1 water-only env yet). Sourced:
     urea_rs_per_kg: float = 242.0 / 45.0  # urea MRP ₹242 per 45 kg bag, Nov 2026 (₹266.5 in Apr 2026 per ANI: confirm on DoF site)
     dap_rs_per_kg: float = 1350.0 / 50.0  # DAP MRP ₹1,350 per 50 kg bag, held for Kharif 2026 (PIB)
-    # UNSOURCED placeholder: cost per kg of N leached below the root zone (0 = not priced).
-    n_leach_rs_per_kg: float = 0.0
+    # Cost per kg of N leached below the root zone. Sourced: median US$0.54/kg N for nitrate
+    # contamination of freshwater (Preza-Fontes et al. 2023, Agricultural & Environmental Letters),
+    # converted at ₹94/US$ (OFX, Oct 2026; check the current rate). A damage cost, not a farmer cost.
+    n_leach_rs_per_kg: float = 0.54 * 94.0
 
 
 DEFAULT_PRICES = Prices()
