@@ -21,6 +21,7 @@ from __future__ import annotations
 import numpy as np
 
 from ..envs.irrigation import IrrigationVecEnv
+from .rules import joint_action
 from ..twin.crop import adjusted_p
 from ..twin.water_balance import effective_rain, grow_roots, water_balance_step
 from ..twin.yield_response import daily_yield_loss
@@ -130,4 +131,5 @@ class MPC:
         want = mu[:, 0]
         lv = env.levels
         idx = np.abs(want[..., None] - lv[None, None, :]).argmin(-1)
-        return np.minimum(idx, obs["action_mask"].sum(-1) - 1)
+        h_idx = np.minimum(idx, obs["action_mask"][..., :: env.kn].sum(-1) - 1)
+        return joint_action(h_idx, obs, env)

@@ -22,6 +22,7 @@ from dataclasses import asdict
 import numpy as np
 import torch
 
+from ..twin.nitrogen import UREA_N_FRACTION, n_day, n_rel_factor
 from ..twin.params import sample_farm
 from ..twin.params import POWER_PROFILES
 from ..twin.weather import WeatherBank, cache_dir
@@ -33,6 +34,7 @@ STATE = [  # attributes copied by ``load_state_from`` (for equivalence tests)
     "fc_et0_mult", "fc_rain_mult", "fc_rain_miss", "fc_rain_false", "obs_eps", "etc_stage",
     "valid", "area", "q", "hmax", "kw", "eff", "last_h", "cum_loss", "taw_per_m", "unif",
     "dr", "taw", "eta_stage", "ym", "max_inf", "subsoil", "n_sim", "n_zones",
+    "n_soil", "n_up_cum", "n_applied", "n_share",
 ]
 
 
@@ -53,7 +55,11 @@ class TorchIrrigationVecEnv:
         self.gen = torch.Generator(device=self.dev)
         self.gen.manual_seed(seed)
         self.levels = self._t(self.cfg.hours_levels)
-        self.k = len(self.cfg.hours_levels)
+        self.kh = len(self.cfg.hours_levels)
+        self.use_n = self.cfg.nitrogen is not None
+        self.nlev = self._t(self.cfg.nitrogen.levels if self.use_n else [0.0])
+        self.kn = len(self.nlev)
+        self.k = self.kh * self.kn  # joint action index = hours_idx * kn + n_idx
         self.f_zone = n_zone_features(self.cfg)
         self.f_farm = n_farm_features(self.cfg)
         c = self.cfg.crop
@@ -164,7 +170,10 @@ class TorchIrrigationVecEnv:
         self.n_zones = torch.ones(N, dtype=L, device=self.dev)
         self.acc = {k: z(N) for k in (
             "water_m3", "energy_kwh", "pump_h", "dp_m3", "irr_mm", "rain_eff_mm", "reward_rs",
-            "stress_days_flowering", "infeasible_h", "yield_loss_rs", "water_rs", "energy_rs", "dp_rs")}
+            "stress_days_flowering", "infeasible_h", "yield_loss_rs", "water_rs", "energy_rs", "dp_rs",
+            "n_kg", "n_up_kg", "n_leach_kg", "n_cost_rs", "n_leach_rs")}
+        self.n_soil, self.n_up_cum, self.n_applied = z(N, Z), z(N, Z), z(N, Z)
+        self.n_share = z(N, T)
         self.arN = torch.arange(N, device=self.dev)
 
     def _crop_curves(self, stretch, kc_mid):
@@ -216,6 +225,9 @@ class TorchIrrigationVecEnv:
         etc = kc * et0[:, :T]
         oh = torch.nn.functional.one_hot(stage.clamp(min=0), N_STAGES) * (stage >= 0)[..., None]
         self.etc_stage[idx] = (etc[..., None] * oh).sum(1)
+        in_season = torch.arange(T, device=self.dev)[None] < sl[:, None]
+        etc_season = torch.where(in_season, etc, torch.zeros_like(etc)).sum(1, keepdim=True)
+        self.n_share[idx] = torch.where(in_season, etc, torch.zeros_like(etc)) / etc_season.clamp(min=1e-9)
 
         prof = self._power_prof[self._randint(0, len(self._power_prof), (k,))]  # (k, 4)
         cut = torch.where(self._rand((k, T + F)) < prof[:, 1:2],
@@ -238,6 +250,9 @@ class TorchIrrigationVecEnv:
         self.last_h[idx] = 0.0
         self.hist[idx] = 0.0
         self.cum_loss[idx] = 0.0
+        self.n_soil[idx] = (self.cfg.nitrogen.init_n if self.use_n else 0.0) * self.valid[idx].to(self.dt)
+        self.n_up_cum[idx] = 0.0
+        self.n_applied[idx] = 0.0
         self.ym[idx] = self._u(fr.ym_kg_ha, (k,))
         self.max_inf[idx] = self._u(fr.max_infiltration_mm, (k,))
         self.subsoil[idx] = self._u(fr.subsoil_depletion_frac, (k,))
@@ -288,7 +303,13 @@ class TorchIrrigationVecEnv:
         return torch.where(self.valid, torch.minimum(self.hmax, p), 0.0)
 
     def action_mask(self):
-        return self.levels[None, None, :] <= self.max_hours_today()[:, :, None] + 1e-6
+        hok = self.levels[None, None, :] <= self.max_hours_today()[:, :, None] + 1e-6  # (N, Z, kh)
+        if self.kn == 1:
+            return hok
+        m = torch.zeros(hok.shape[:2] + (self.kh, self.kn), dtype=torch.bool, device=self.dev)
+        m[..., 0] = hok
+        m[..., 1:, 1:] = hok[..., 1:, None]  # a N dose needs a pump run (hours > 0)
+        return m.reshape(hok.shape[:2] + (self.k,))
 
     def mm_per_hour(self):
         return torch.where(self.valid, self.q * self.eff / (self.area * 10.0).clamp(min=1e-9), 0.0)
@@ -319,8 +340,12 @@ class TorchIrrigationVecEnv:
         ], -1)
         if c.history_days:
             zf = torch.cat([zf, self.hist.reshape(N, Z, -1)], -1)
+        if self.use_n:
+            zf = torch.cat([zf, (self.n_soil / 100.0)[..., None],
+                            (self.n_up_cum / c.nitrogen.u_total)[..., None]], -1)
         zf = zf * self.valid[..., None]
         pw = self.power
+        pr = c.prices
         ff = torch.cat([
             torch.stack([self.t / self.season_len, self.season_len / 150.0, self._row(pw) / 24.0,
                          self.n_sim * self._row(pw) / (24.0 * Z)], -1),
@@ -330,13 +355,13 @@ class TorchIrrigationVecEnv:
             (self.n_zones / Z)[:, None],
             self._weights[None].expand(N, 4),
             self._t([c.forecast_noise, c.obs_noise * 10])[None].expand(N, 2),
-        ], -1).to(self.dt)
+        ] + ([self._t([pr.urea_rs_per_kg / 5.0])[None].expand(N, 1)] if self.use_n else []), -1).to(self.dt)
         return {"zones": zf, "farm": ff, "zone_mask": self.valid.to(self.dt), "action_mask": self.action_mask()}
 
     def _project(self, hours, cap):
         lvl = torch.searchsorted(self.levels, (hours - 1e-6).contiguous())
         infeasible = (hours.sum(1) - cap).clamp(min=0.0)
-        for _ in range(self.cfg.z_max * self.k):
+        for _ in range(self.cfg.z_max * self.kh):
             over = hours.sum(1) > cap + 1e-6
             if not bool(over.any()):
                 break
@@ -355,14 +380,17 @@ class TorchIrrigationVecEnv:
             dep_seen = ((self.dr / self.taw.clamp(min=1e-9)).mean(-1)
                         + self.obs_eps[ar, t.clamp(max=c.t_max - 1)]).clamp(0, 1.2)
         action = torch.as_tensor(action, device=self.dev).long().reshape(self.n, c.z_max)
+        h_idx = (action // self.kn).clamp(0, self.kh - 1)
+        n_idx = (action % self.kn).clamp(0, self.kn - 1)
 
-        req = self.levels[action.clamp(0, self.k - 1)] * self.valid
+        req = self.levels[h_idx] * self.valid
         maxh = self.max_hours_today()
         ok = self.levels[None, None, :] <= maxh[:, :, None] + 1e-6
         best = self.levels[(ok.sum(-1) - 1).clamp(min=0)]
         hours = torch.where(req > maxh + 1e-6, best, req)
         cap = self.n_sim * self._row(self.power)
         hours, infeasible_h = self._project(hours, cap)
+        dose = torch.where(hours > 0, self.nlev[n_idx], torch.zeros_like(hours)) * self.valid
 
         et0, rain, stage = self.et0[ar, t], self.rain[ar, t], self.stage[ar, t]
         etc = self.kc[ar, t] * et0
@@ -386,9 +414,19 @@ class TorchIrrigationVecEnv:
         oh = torch.nn.functional.one_hot(stage_c, N_STAGES).to(self.dt)
         self.eta_stage = self.eta_stage + eta[..., None] * oh[:, None, None, :]
 
+        if self.use_n:
+            water_in = irr_net.mean(-1) + rain_eff[:, None]
+            self.n_soil, n_up, n_leach, n_loss = n_day(
+                torch, self.n_soil, dose, self.n_share[ar, t][:, None], self.valid.to(self.dt),
+                dp.mean(-1), water_in, c.nitrogen)
+            self.n_up_cum = self.n_up_cum + n_up
+            self.n_applied = self.n_applied + dose
+
         etc_tot = self.etc_stage[ar, stage_c]
         loss_z = (self.ky[ar, t][:, None] * (etc[:, None] - eta.mean(-1))
                   / etc_tot[:, None].clamp(min=1e-9)) * self.valid
+        if self.use_n:
+            loss_z = loss_z + n_loss
         self.cum_loss = self.cum_loss + loss_z
 
         value_per_ha = pr.maize_rs_per_kg * self.ym
@@ -399,7 +437,16 @@ class TorchIrrigationVecEnv:
         water_rs = pr.water_rs_per_m3 * water_m3
         energy_rs = pr.energy_rs_per_kwh * energy
         dp_rs = pr.dp_rs_per_m3 * dp_m3
-        reward_rs = -(yield_loss_rs + water_rs + energy_rs + dp_rs + pr.infeasible_rs_per_h * infeasible_h)
+        if self.use_n:
+            n_kg = (dose * self.area).sum(1)
+            n_cost_rs = n_kg / UREA_N_FRACTION * pr.urea_rs_per_kg
+            n_leach_kg = (n_leach * self.area).sum(1)
+            n_leach_rs = pr.n_leach_rs_per_kg * n_leach_kg
+            n_up_kg = (n_up * self.area).sum(1)
+        else:
+            n_kg = n_cost_rs = n_leach_kg = n_leach_rs = n_up_kg = torch.zeros_like(water_m3)
+        reward_rs = -(yield_loss_rs + water_rs + energy_rs + dp_rs + pr.infeasible_rs_per_h * infeasible_h
+                      + n_cost_rs + n_leach_rs)
 
         tot_area = self.area.sum(1)
         a = self.acc
@@ -415,6 +462,11 @@ class TorchIrrigationVecEnv:
         a["water_rs"] += water_rs
         a["energy_rs"] += energy_rs
         a["dp_rs"] += dp_rs
+        a["n_kg"] += n_kg
+        a["n_up_kg"] += n_up_kg
+        a["n_leach_kg"] += n_leach_kg
+        a["n_cost_rs"] += n_cost_rs
+        a["n_leach_rs"] += n_leach_rs
         self.last_h = hours.clone()  # clone: reset of finished farms must not alter info['hours']
         if c.history_days:
             today = torch.stack([dep_seen, hours / 8.0], -1)[:, :, None]
@@ -431,6 +483,8 @@ class TorchIrrigationVecEnv:
             ratio = torch.where(self.etc_stage[:, None, None] > 0,
                                 self.eta_stage / self.etc_stage[:, None, None].clamp(min=1e-9), 1.0)
             rel = (1.0 - ky * (1.0 - ratio)).clamp(0.0, 1.0).prod(-1).mean(-1)
+            if self.use_n:
+                rel = rel * n_rel_factor(self.n_up_cum, c.nitrogen)
             rel = torch.where(failed[:, None], 0.0, rel)
             corr = value_per_ha * (self.area * (rel - (1.0 - self.cum_loss))).sum(1)
             reward_rs = torch.where(done, reward_rs + corr, reward_rs)
@@ -458,6 +512,9 @@ class TorchIrrigationVecEnv:
             "dp_frac": a["dp_m3"] / (a["water_m3"] + a["rain_eff_mm"] * 10.0 * tot).clamp(min=1.0),
             "stress_days_flowering": a["stress_days_flowering"].clone(), "infeasible_h": a["infeasible_h"].clone(),
             "return_rs_ha": a["reward_rs"] / tot,
-            "profit_rs_ha": yld * self.cfg.prices.maize_rs_per_kg - (a["water_rs"] + a["energy_rs"]) / tot,
+            "profit_rs_ha": yld * self.cfg.prices.maize_rs_per_kg - (a["water_rs"] + a["energy_rs"] + a["n_cost_rs"]) / tot,
+            "n_kg_ha": a["n_kg"] / tot, "n_up_kg_ha": a["n_up_kg"] / tot,
+            "n_leach_kg_ha": a["n_leach_kg"] / tot, "n_cost_rs_ha": a["n_cost_rs"] / tot,
+            "n_use_eff": a["n_up_kg"] / a["n_kg"].clamp(min=1e-9),
             "failed": failed.to(self.dt),
         }

@@ -1,0 +1,35 @@
+# PPO v2 (water + nitrogen fertigation) on Apple Silicon (MPS) or CPU. Same curriculum and
+# sizes as ppo_v1_mps.yaml; the only change is the N fertigation action (docs/plans/rl-v1-irrigation.md Phase 6).
+# Each action is (pump hours, N dose) jointly: 7 hours levels x 4 dose levels per zone.
+# Smoke test first:  python scripts/train.py --config configs/train/ppo_v2_n_mps.yaml --run runs/v2_n_smoke --scale 0.01
+
+ppo:
+  engine: torch
+  device: auto
+  pool_size: 4000
+  num_envs: 4096
+  num_steps: 32
+  gamma: 0.995
+  gae_lambda: 0.95
+  lr: 3.0e-4
+  update_epochs: 4
+  num_minibatches: 8
+  ent_coef: 0.005
+  hidden: 128
+  eval_every: 25
+  log_every: 1
+
+base_env:
+  years: [1991, 2014]
+  nitrogen: true  # NParams defaults: doses 0/20/40/60 kg N/ha, U_total 200, init 30 (see twin/nitrogen.py)
+
+stages:
+  - name: s1_one_zone
+    steps: 20000000
+    env: {n_zones: 1}
+  - name: s2_multi_zone
+    steps: 120000000
+    env: {}
+  - name: s3_noisy_forecast
+    steps: 120000000
+    env: {forecast_noise: 1.0}

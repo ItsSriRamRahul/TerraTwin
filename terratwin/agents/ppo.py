@@ -21,6 +21,7 @@ from torch import nn
 
 from ..device import enable_fast_matmul, resolve_device
 from ..envs.irrigation import EnvConfig, IrrigationVecEnv
+from ..twin.nitrogen import NParams
 from ..envs.irrigation_torch import TorchIrrigationVecEnv
 from ..eval.rollout import eval_env, run_season, summarise
 from ..twin.weather import WeatherBank
@@ -202,6 +203,8 @@ def make_env_cfg(base: dict) -> EnvConfig:
     for k, v in base.items():
         if not hasattr(cfg, k):
             raise KeyError(f"unknown env option {k}")
+        if k == "nitrogen":  # YAML: true (defaults), a dict of NParams fields, or false/null (v1)
+            v = NParams(**v) if isinstance(v, dict) else (NParams() if v is True else None)
         setattr(cfg, k, tuple(v) if isinstance(v, list) and k == "years" else v)
     return cfg
 

@@ -141,5 +141,18 @@ class TorchMPC:
         # Quantise day 1 to the nearest valid duration level
         want = mu[:, 0]
         idx = (want[..., None] - env.levels).abs().argmin(-1)
-        n_ok = env.action_mask().sum(-1)
-        return torch.minimum(idx, n_ok - 1).long()
+        n_ok = env.action_mask()[..., :: env.kn].sum(-1)
+        h_idx = torch.minimum(idx, n_ok - 1).long()
+        return _joint_torch(h_idx, env)
+
+
+def _joint_torch(h_idx, env):
+    """GPU twin of ``rules.joint_action``: hours index → joint action with the N-split schedule."""
+    kn = env.kn
+    if kn == 1:
+        return h_idx
+    top = kn - 1
+    events = sum((env.t[:, None] >= d).to(torch.float32) for d in (20, 35, 50, 65))
+    target = env.nlev[top] * events
+    want = (env.n_applied < target - 1e-6) & (h_idx > 0) & env.valid
+    return h_idx * kn + torch.where(want, top, 0)

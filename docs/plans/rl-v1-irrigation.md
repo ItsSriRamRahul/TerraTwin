@@ -132,7 +132,7 @@ With the correction, the season return is exactly −(lost yield value + water +
 Establishment is not a separate Ky stage: its tiny ΣETc made a 1 mm deficit cost more than at flowering (1.8 % vs 1.3 % of yield),
 and PPO v1 learned to keep seedlings at field capacity.
 
-Default prices/weights live in `Prices` (`terratwin/envs/irrigation.py`): maize ₹24/kg, water ₹5/m³, energy ₹7/kWh, deep percolation ₹2/m³. They are fixed in v1. Conditioning the policy on the weights (for the app's slider) comes in Phase 4b.
+Default prices/weights live in `Prices` (`terratwin/envs/irrigation.py`). Sourced: maize ₹24.10/kg (MSP kharif 2026-27, ₹2,410/q), energy ₹5.33/kWh (TGERC APPC 2025-26, Telangana). Water ₹0/m³ (no groundwater cash price; pumping is charged via energy). Deep percolation ₹2/m³ is an unsourced placeholder. They are fixed in v1. Conditioning the policy on the weights (for the app's slider) comes in Phase 4b.
 
 **Episode:** reset samples the farm, zones, soil, pumps, sowing date (Oct 15 – Nov 30), weather year (from the split) and twin parameters. The episode is truncated at harvest and terminated if the crop fails.
 
@@ -183,9 +183,11 @@ Each phase ends with tests passing and a short entry in TODO.md.
 - [ ] Stress tests: dry years, borewell yield −30 %, sensor noise ×2, AP 9 h power vs TS 24 h
 
 ### Phase 6 (v2): nitrogen fertigation
-- [ ] `twin/nitrogen.py`: soil N pool per zone, stage-based uptake, leaching tied to DP, N-stress effect on yield
-- [ ] Action `(hours, N_dose)`; the injector applies N only while the pump runs, so a dose needs hours > 0 (masked otherwise)
-- [ ] Reward: + fertilizer cost and leached N; baseline = PJTSAU split-dose schedule (≈ 200–240 kg N/ha, *verify*)
+- [x] `twin/nitrogen.py`: soil N pool per zone (one pool per zone), daily ETc-share demand, uptake capped by the pool, leaching = pool × DP/water-in, N-stress as an additive yield share with the same terminal product as water. Shared by the NumPy and GPU envs (`tests/test_nitrogen.py`, `tests/test_torch_env.py`).
+- [x] Action: joint `(hours, N dose)` index = `hours_idx × kn + dose_idx`, enabled by `EnvConfig.nitrogen` (`None` = v1). A dose needs hours > 0 (masked; the env also drops it on non-pumping days).
+- [~] Reward: fertilizer cost (urea, ₹/kg N via 46 % N) added. Leached N is priced at ₹0 (`Prices.n_leach_rs_per_kg`, UNSOURCED). Baseline: fixed PJTSAU-style split, 4 × 60 kg N/ha at days 20/35/50/65 (240 kg/ha, *verify*). The MPC plans hours only and follows the same N schedule.
+- [~] Model assumptions still to check against field data: `u_total` 200 kg/ha, `init_n` 30 kg/ha, mineralisation 0.5 kg/ha/day, access 0.5/day, `ky_n` 1.0 (all in `NParams`, marked as assumptions).
+- [ ] Full PPO v2 training run (only a 1 % smoke test has been run: `configs/train/ppo_v2_n_mps.yaml`).
 - [ ] Validate on DSSAT-CERES-Maize (better N model than AquaCrop)
 
 ---
