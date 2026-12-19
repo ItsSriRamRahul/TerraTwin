@@ -66,7 +66,10 @@ def test_rollout_gives_one_return_per_replica_and_stops(bank):
     obs, acts, lp, alive, R = _rollout(env, net, G)
     assert R.shape == (G * n_groups,)
     assert bool((R != 0).all())
-    # replicas of one farm-season share their season length, so they finish on the same day
+    # replicas of one farm-season share their season length; a replica can stop earlier if its
+    # crop fails under its own actions, so the days alive are bounded by the shared length
+    sl = env.season_len.view(n_groups, G)
+    assert bool((sl == sl[:, :1]).all())
     days = alive.sum(0).view(n_groups, G)
-    assert bool((days == days[:, :1]).all())
+    assert bool((days <= sl).all())
     assert alive.shape[1] == G * n_groups
