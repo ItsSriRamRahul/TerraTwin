@@ -117,17 +117,26 @@ def sample_farm(rng: np.random.Generator, ranges: FarmRanges, cells_per_zone: in
     )
 
 
-def sample_power_hours(rng: np.random.Generator, profile: str, days: int) -> np.ndarray:
-    """Daily hours of three-phase farm power. *Verify current discom policy.*
+# Farm power supply profiles: (base hours/day, P(outage on a day), outage length range in h).
+# *Verify current discom policy.*
+#   ts_24h: Telangana free 24 h supply, with occasional outages.
+#   ap_9h:  Andhra Pradesh 9 h daytime supply, with occasional cuts.
+POWER_PROFILES: dict[str, tuple[float, float, float, float]] = {
+    "ts_24h": (24.0, 0.15, 2.0, 10.0),
+    "ap_9h": (9.0, 0.25, 1.0, 4.0),
+}
 
-    ts_24h: Telangana free 24 h supply, with occasional outages.
-    ap_9h:  Andhra Pradesh 9 h daytime supply, with occasional cuts.
-    """
-    if profile == "ts_24h":
-        base, p_cut, cut = 24.0, 0.15, (2.0, 10.0)
-    elif profile == "ap_9h":
-        base, p_cut, cut = 9.0, 0.25, (1.0, 4.0)
-    else:
+
+def expected_power_hours(profile: str) -> float:
+    """Hours a farmer can plan on from the published schedule: base minus the mean outage."""
+    base, p_cut, lo, hi = POWER_PROFILES[profile]
+    return base - p_cut * 0.5 * (lo + hi)
+
+
+def sample_power_hours(rng: np.random.Generator, profile: str, days: int) -> np.ndarray:
+    """Realised daily hours of three-phase farm power (see ``POWER_PROFILES``)."""
+    if profile not in POWER_PROFILES:
         raise ValueError(profile)
-    cuts = np.where(rng.random(days) < p_cut, rng.uniform(*cut, size=days), 0.0)
+    base, p_cut, lo, hi = POWER_PROFILES[profile]
+    cuts = np.where(rng.random(days) < p_cut, rng.uniform(lo, hi, size=days), 0.0)
     return np.maximum(base - cuts, 0.0)

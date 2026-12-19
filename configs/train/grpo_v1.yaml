@@ -1,0 +1,31 @@
+# GRPO on the GPU twin, whole-season groups (Phase 3 plan §1.4 (a)). Same curriculum as ppo_v1_gpu.yaml.
+# Each iteration: n_groups farm-seasons × group_size replicas, each replica plays one full season.
+# Start with G=4 (plan C6). Compare with PPO on the same stage-4 setup before adopting (§1.5).
+
+grpo:
+  n_groups: 256
+  group_size: 4
+  lr: 3.0e-4
+  update_epochs: 2
+  num_minibatches: 4
+  kl_coef: 0.02
+  ent_coef: 0.005
+  hidden: 128
+  device: cuda
+  pool_size: 20000
+  eval_every: 10
+  patience: 0
+
+base_env:
+  years: [1991, 2014]
+
+stages:
+  - name: s1_one_zone
+    steps: 20000000
+    env: {n_zones: 1}
+  - name: s2_multi_zone
+    steps: 120000000
+    env: {}
+  - name: s3_noisy_forecast
+    steps: 120000000
+    env: {forecast_noise: 1.0}

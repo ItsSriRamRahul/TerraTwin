@@ -25,6 +25,7 @@ from terratwin.baselines.mpc import MPC
 from terratwin.baselines.rules import FAO56Checkbook
 from terratwin.envs.irrigation import EnvConfig, IrrigationVecEnv
 from terratwin.twin.weather import WeatherBank
+from terratwin.device import resolve_device
 
 
 def trace(policy, env, opts):
@@ -59,7 +60,7 @@ def main():
     opts = {"seeds": [args.seed], "season_idx": [args.season]}
     pols = [FAO56Checkbook(0.5), MPC()]
     if args.ckpt:
-        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        dev = str(resolve_device("auto"))
         net, _ = load_policy(args.ckpt, dev)
         pols.append(TorchPolicy(net, dev))
 

@@ -24,6 +24,30 @@ def hours_to_level(hours: np.ndarray, levels: np.ndarray, mask: np.ndarray, mode
     return np.minimum(want, max_valid)
 
 
+# Fixed fertigation schedule for the v2 baselines: a PJTSAU-style split, 60 kg N/ha at each of
+# these days after sowing (240 kg/ha total), applied on the first pumping day after each date.
+N_SPLIT_DAYS = (20, 35, 50, 65)
+
+
+def _hours_mask(obs, env):
+    """Allowed hours levels (N, Z, kh): the no-fertigation entry of each joint action."""
+    return obs["action_mask"][..., :: env.kn]
+
+
+def joint_action(hour_idx, obs, env):
+    """Hours-level indices → joint action indices, adding the fixed N-split schedule (v2 only)."""
+    kn = env.kn
+    if kn == 1:
+        return hour_idx
+    top = kn - 1  # largest fertigation level
+    day = _day(obs)[:, None]
+    events = sum((day >= d).astype(float) for d in N_SPLIT_DAYS)
+    target = env.nlev[top] * events
+    applied = getattr(env, "n_applied", np.zeros(hour_idx.shape))
+    want = (applied < target - 1e-6) & (hour_idx > 0) & obs["zone_mask"].astype(bool)
+    return hour_idx * kn + np.where(want, top, 0)
+
+
 def _zone(obs, name):
     return obs["zones"][..., F[name]]
 
@@ -67,7 +91,7 @@ class FarmerFixed:
         h = np.where(kc < 0.5, self.hours[0], np.where(kc < 1.0, self.hours[1], self.hours[2]))
         on = (day % self.interval == 0) & (day < T - self.stop_before)
         want = np.where(on, h, 0.0)[:, None] * obs["zone_mask"]
-        return hours_to_level(want, env.levels, obs["action_mask"], mode="floor")
+        return joint_action(hours_to_level(want, env.levels, _hours_mask(obs, env), mode="floor"), obs, env)
 
 
 class FAO56Checkbook:
@@ -87,7 +111,7 @@ class FAO56Checkbook:
         T = np.rint(obs["farm"][:, 1] * 150).astype(int)
         go = (dep >= self.trigger_frac * p) & (day < T - self.stop_before)[:, None]
         want = np.where(go, refill_h, 0.0) * obs["zone_mask"]
-        return hours_to_level(want, env.levels, obs["action_mask"], mode="ceil")
+        return joint_action(hours_to_level(want, env.levels, _hours_mask(obs, env), mode="ceil"), obs, env)
 
 
 class SensorThreshold:
@@ -105,4 +129,4 @@ class SensorThreshold:
         T = np.rint(obs["farm"][:, 1] * 150).astype(int)
         go = (dep90 >= self.threshold) & (day < T - self.stop_before)[:, None]
         want = np.where(go, self.hours, 0.0) * obs["zone_mask"]
-        return hours_to_level(want, env.levels, obs["action_mask"], mode="floor")
+        return joint_action(hours_to_level(want, env.levels, _hours_mask(obs, env), mode="floor"), obs, env)

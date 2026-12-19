@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import csv
 import datetime as dt
+import hashlib
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +19,11 @@ import yaml
 from .et0 import ea_from_rh_mean, et0_pm
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def cache_dir() -> Path:
+    """Where processed, derived data is cached (gitignored). Override with TERRATWIN_CACHE_DIR."""
+    return Path(os.environ.get("TERRATWIN_CACHE_DIR", ROOT / "data/processed"))
 SEASON_START = (10, 1)  # 1 October
 WINDOW_DAYS = 250  # 1 Oct .. ~7 Jun: covers late sowing + long season + forecast horizon
 
@@ -57,9 +64,34 @@ class WeatherBank:
         return WeatherBank(self.rain[m], self.et0[m], self.site[m], self.year[m], self.site_names)
 
     @classmethod
-    def load(cls, data_dir: Path | None = None, sites_yaml: Path | None = None) -> "WeatherBank":
+    def load(cls, data_dir: Path | None = None, sites_yaml: Path | None = None,
+             cache: bool = True) -> "WeatherBank":
+        """Build from the raw CSVs, or reuse ``data/processed/weather_bank.npz`` when the raw
+        CSVs and the sites config are unchanged (the cache key is a hash of their bytes)."""
         data_dir = Path(data_dir or ROOT / "data/raw")
-        cfg = yaml.safe_load(Path(sites_yaml or ROOT / "configs/site/sites.yaml").read_text())
+        sites_yaml = Path(sites_yaml or ROOT / "configs/site/sites.yaml")
+        if not cache:
+            return cls._build(data_dir, sites_yaml)
+        names = list(yaml.safe_load(sites_yaml.read_text())["sites"])
+        h = hashlib.sha256(sites_yaml.read_bytes())
+        for name in names:
+            path = data_dir / f"power_{name}.csv"
+            if path.exists():
+                h.update(path.read_bytes())
+        key = h.hexdigest()[:16]
+        path = cache_dir() / f"weather_bank_{key}.npz"
+        if path.exists():
+            z = np.load(path, allow_pickle=False)
+            return cls(z["rain"], z["et0"], z["site"], z["year"], [str(s) for s in z["site_names"]])
+        bank = cls._build(data_dir, sites_yaml)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(path, rain=bank.rain, et0=bank.et0, site=bank.site, year=bank.year,
+                 site_names=np.array(bank.site_names))
+        return bank
+
+    @classmethod
+    def _build(cls, data_dir: Path, sites_yaml: Path) -> "WeatherBank":
+        cfg = yaml.safe_load(sites_yaml.read_text())
         names, rains, et0s, site_idx, years = [], [], [], [], []
         for si, (name, s) in enumerate(cfg["sites"].items()):
             path = data_dir / f"power_{name}.csv"

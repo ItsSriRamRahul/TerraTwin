@@ -1,0 +1,34 @@
+# PPO v1 on Apple Silicon (MPS) or CPU: same curriculum as ppo_v1_gpu.yaml, smaller
+# env pool and batch to fit an 8-16 GB unified-memory Mac. Measured: MPS only beats CPU
+# from ~4k envs up (see docs/results/mac_device_benchmark.md). Device "auto" picks cuda > mps > cpu.
+# Smoke test first:  python scripts/train.py --config configs/train/ppo_v1_mps.yaml --run runs/mps_smoke --scale 0.01
+
+ppo:
+  engine: torch
+  device: auto
+  pool_size: 4000
+  num_envs: 4096
+  num_steps: 32         # 131k transitions per update
+  gamma: 0.995
+  gae_lambda: 0.95
+  lr: 3.0e-4
+  update_epochs: 4
+  num_minibatches: 8    # 16k per minibatch: the update's activations, not the env, dominate memory on an 8 GB Mac
+  ent_coef: 0.005
+  hidden: 128
+  eval_every: 25
+  log_every: 1
+
+base_env:
+  years: [1991, 2014]
+
+stages:
+  - name: s1_one_zone
+    steps: 20000000
+    env: {n_zones: 1}
+  - name: s2_multi_zone
+    steps: 120000000
+    env: {}
+  - name: s3_noisy_forecast
+    steps: 120000000
+    env: {forecast_noise: 1.0}

@@ -1,0 +1,37 @@
+# PPO v1 curriculum for an RTX 3050 Ti (4 GB VRAM laptop GPU), CUDA only.
+# Smaller than ppo_v1_gpu.yaml (4096 envs): 2048 envs x 32 steps = 65k transitions per update,
+# split into 8 minibatches of 8k, so the update's activations fit in 4 GB.
+# If you hit CUDA out-of-memory: halve num_envs (and pool_size) first.
+#
+# Run:   python scripts/train.py --config configs/train/ppo_3050ti.yaml --run runs/ppo_3050ti --profile --gpu-rate 0
+# Check: python scripts/train.py ... --scale 0.01   (a quick smoke run before the full budget)
+
+ppo:
+  engine: torch
+  device: cuda
+  pool_size: 8000
+  num_envs: 2048
+  num_steps: 32
+  gamma: 0.995
+  gae_lambda: 0.95
+  lr: 3.0e-4
+  update_epochs: 4
+  num_minibatches: 8
+  ent_coef: 0.005
+  hidden: 128
+  eval_every: 25
+  log_every: 10
+
+base_env:
+  years: [1991, 2014]
+
+stages:
+  - name: s1_one_zone
+    steps: 20000000
+    env: {n_zones: 1}
+  - name: s2_multi_zone
+    steps: 120000000
+    env: {}
+  - name: s3_noisy_forecast
+    steps: 120000000
+    env: {forecast_noise: 1.0}

@@ -4,7 +4,7 @@ import pytest
 from terratwin.baselines.rules import FAO56Checkbook, NoIrrigation, RandomPolicy
 from terratwin.envs.irrigation import EnvConfig, IrrigationScheduleEnv, IrrigationVecEnv
 from terratwin.eval.rollout import eval_env, run_season
-from terratwin.twin.crop import MAIZE_RABI, crop_curves
+from terratwin.twin.crop import FLOWERING, KY_STAGE_NAMES, MAIZE_RABI, CropParams, crop_curves
 from terratwin.twin.water_balance import stress_coefficient, water_balance_step
 from terratwin.twin.weather import WeatherBank
 from terratwin.twin.yield_response import relative_yield
@@ -50,6 +50,27 @@ def test_crop_curves():
     assert cc.zr[0, 0] == pytest.approx(0.2) and cc.zr[0, 80] == pytest.approx(0.9)
     assert cc.ky[0, 70] == pytest.approx(1.5)  # flowering
     assert cc.kc[0, 130] == 0 and cc.ky_stage_id[0, 130] == -1
+
+
+def test_no_stage_penalises_deficit_more_than_flowering():
+    """Per-mm yield penalty Ky_s / ΣETc_s must peak at flowering.
+
+    A separate establishment stage (Ky 0.4 over ~22 mm ETc) made a 1 mm seedling deficit cost
+    more than at flowering, and PPO learned to over-irrigate early in the season.
+    """
+    cc = crop_curves(MAIZE_RABI, np.array([0.85, 1.0, 1.15]), np.array([1.15, 1.2, 1.25]), 150)
+    for i in range(3):
+        T = cc.season_len[i]
+        et0 = np.linspace(3.5, 6.0, T)  # rabi ET0 ramp, Nov -> Mar
+        etc = cc.kc[i, :T] * et0
+        sid = cc.ky_stage_id[i, :T]
+        per_mm = np.array([MAIZE_RABI.ky_stage[s] / etc[sid == s].sum() for s in range(len(KY_STAGE_NAMES))])
+        assert per_mm.argmax() == FLOWERING, per_mm
+
+
+def test_crop_params_stage_count_checked():
+    with pytest.raises(ValueError):
+        CropParams(ky_stage=(0.4, 0.4, 1.5, 0.5, 0.2))
 
 
 def test_relative_yield():

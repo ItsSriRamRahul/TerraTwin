@@ -10,8 +10,12 @@ from dataclasses import dataclass
 
 import numpy as np
 
-# FAO-33 yield-response stages for maize.
-KY_STAGE_NAMES = ("establishment", "vegetative", "flowering", "yield_formation", "ripening")
+# FAO-33 yield-response stages for maize. Establishment is grouped with the vegetative period,
+# as in FAO-33's maize table. As a separate stage its tiny total ETc (Kc 0.3, ~20 days) made a
+# 1 mm deficit cost more yield than at flowering, which taught the policy to over-irrigate
+# seedlings (see docs/results/2026-11-04-ppo-v1.md, "Early over-irrigation").
+KY_STAGE_NAMES = ("vegetative", "flowering", "yield_formation", "ripening")
+FLOWERING = KY_STAGE_NAMES.index("flowering")
 
 
 @dataclass(frozen=True)
@@ -26,9 +30,14 @@ class CropParams:
     zr_max: float = 0.90  # m, drip-irrigated maize (FAO-56 range 1.0-1.7 m, shallower under drip)
     p_base: float = 0.55  # FAO-56 Table 22, adjusted daily for ETc
     # FAO-33 stages as cumulative fraction of the season, and their Ky.
-    ky_stage_end_frac: tuple[float, ...] = (0.16, 0.44, 0.60, 0.80, 1.00)
-    ky_stage: tuple[float, ...] = (0.4, 0.4, 1.5, 0.5, 0.2)
+    ky_stage_end_frac: tuple[float, ...] = (0.44, 0.60, 0.80, 1.00)
+    ky_stage: tuple[float, ...] = (0.4, 1.5, 0.5, 0.2)
     ym_kg_ha: float = 8000.0  # potential yield, randomised per farm
+
+    def __post_init__(self):
+        n = len(KY_STAGE_NAMES)
+        if len(self.ky_stage) != n or len(self.ky_stage_end_frac) != n:
+            raise ValueError(f"ky_stage and ky_stage_end_frac need {n} entries, one per KY_STAGE_NAMES")
 
 
 MAIZE_RABI = CropParams()
@@ -42,7 +51,7 @@ class CropCurves:
     kc: np.ndarray
     zr: np.ndarray
     ky: np.ndarray
-    ky_stage_id: np.ndarray  # int, 0..4; -1 after harvest
+    ky_stage_id: np.ndarray  # int, 0..len(KY_STAGE_NAMES)-1; -1 after harvest
     alive: np.ndarray  # bool, day < season_len
 
 
@@ -89,7 +98,7 @@ def crop_curves(
 
     frac = d / season_len[:, None]
     bounds = np.asarray(crop.ky_stage_end_frac)
-    stage_id = np.searchsorted(bounds, frac, side="right")  # 0..5
+    stage_id = np.searchsorted(bounds, frac, side="right")
     alive = d < season_len[:, None]
     stage_id = np.where(alive, np.minimum(stage_id, len(bounds) - 1), -1)
     ky = np.where(alive, np.asarray(crop.ky_stage)[np.maximum(stage_id, 0)], 0.0)
